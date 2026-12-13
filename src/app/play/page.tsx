@@ -24,6 +24,8 @@ import {
   Heart,
   X,
 } from 'lucide-react';
+import { followTencent } from '@/lib/online-comments';
+import { episodeForMatch, replaceComments, sampleComments, timedComments } from '@/lib/danmaku-queue';
 import { useRouter, useSearchParams } from 'next/navigation';
 import React, {
   type PointerEvent as ReactPointerEvent,
@@ -193,13 +195,11 @@ function PlayPageClient() {
   const [videoUrl, setVideoUrl] = useState('');
 
   // 弹幕相关状态
-  const [danmakuEnabled, setDanmakuEnabled] = useState(false);
-  const [danmakuOffset, setDanmakuOffset] = useState(0); // 秒，可正可负
+  const offsetRef = useRef(0);
   const danmakuPluginRef = useRef<any>(null);
   const danmakuFileRef = useRef<File | null>(null); // 存储本地弹幕文件
   const danmakuFilesRef = useRef<File[]>([]); // 存储批量上传的弹幕文件
   const [danmakuFilesList, setDanmakuFilesList] = useState<File[]>([]); // 用于UI显示
-  const isFirstLoadRef = useRef(true); // 标记是否是首次加载
   // 弹幕高级加载面板
   const [danmakuPanelOpen, setDanmakuPanelOpen] = useState(false);
   type DanmakuSourceType =
@@ -234,14 +234,19 @@ function PlayPageClient() {
   
   // 获取当前视频的弹幕源存储key
   const getDanmakuSourcesKey = () => {
-    const source = searchParams.get('source') || currentSource;
-    const id = searchParams.get('id') || currentId;
+    const source = currentSource || searchParams.get('source');
+    const id = currentId || searchParams.get('id');
     if (!source || !id) {
       return 'loaded_danmaku_sources_default';
     }
-    return `loaded_danmaku_sources_${source}_${id}`;
+    const base = `loaded_danmaku_sources_${source}_${id}`;
+    return currentEpisodeIndex ? `${base}_ep${currentEpisodeIndex+1}` : base;
   };
-  
+  const sourceKey = getDanmakuSourcesKey();
+  const [restoredKey, setRestoredKey] = useState('');
+  const uploadRef = useRef<AbortController | null>(null);
+  const sourcesRef = useRef<LoadedDanmakuSource[]>([]);
+
   // 保存弹幕源到 localStorage
   const saveLoadedDanmakuSources = (sources: LoadedDanmakuSource[]) => {
     try {
@@ -258,112 +263,46 @@ function PlayPageClient() {
   // 删除已加载的弹幕源
   const removeDanmakuSource = (sourceId: string) => {
     const newSources = loadedDanmakuSources.filter(s => s.id !== sourceId);
+    sourcesRef.current = newSources;
     setLoadedDanmakuSources(newSources);
+    setDanmakuApplied(false);
     saveLoadedDanmakuSources(newSources);
   };
   
-  // 应用所有弹幕源（合并显示）
-  const applyAllDanmakuSources = async () => {
-    const plugin = getDanmakuPlugin();
-    if (!plugin || typeof plugin.load !== 'function') {
-      console.warn('[danmaku] 插件未就绪，无法应用弹幕');
-      return;
+  // Do not apply the previous episode's saved list while the new key is loading.
+  useEffect(() => {
+    const controller = new AbortController();
+    uploadRef.current = controller;
+    let sources: LoadedDanmakuSource[] = [];
+    try {
+      const saved = JSON.parse(localStorage.getItem(sourceKey) || '[]');
+      if (Array.isArray(saved)) {
+        sources = saved.filter(s => s && typeof s.label === 'string' && Array.isArray(s.data))
+          .map(s => ({ ...s, count: s.data.length }));
+      }
+    } catch (err) {
+      console.warn('[danmaku] 无法恢复本集弹幕源', err);
     }
+    sourcesRef.current = sources;
+    setLoadedDanmakuSources(sources);
+    setRestoredKey(sourceKey);
+    setDanmakuApplied(false);
+    setDanmakuLoading(false);
+    setDanmakuMsg(null);
+    danmakuFilesRef.current = [];
+    danmakuFileRef.current = null;
+    setDanmakuFilesList([]);
+    return () => controller.abort();
+  }, [sourceKey]);
 
-    // 1. 先清除所有已有弹幕
-    await plugin.load([]);
-    await clearAllDanmakuDOM();
-    await new Promise(resolve => setTimeout(resolve, 50));
-    
-    if (loadedDanmakuSources.length === 0) {
-      showPlayerNotice('请先添加弹幕源', 1500);
-      setDanmakuApplied(false);
-      return;
-    }
-    
-    // 2. 合并所有源的弹幕数据
-    let allData: any[] = [];
-    loadedDanmakuSources.forEach(source => {
-      allData = allData.concat(source.data);
-    });
-    
-    // 3. 按时间排序
-    allData.sort((a, b) => (a.time || 0) - (b.time || 0));
-    
-    // 4. 应用关键词和密度过滤
-    const originalCount = allData.length;
-    const filter = buildDanmakuFilter();
-    allData = allData.filter(filter);
-    const afterFilter = allData.length;
-    const blockedCount = originalCount - afterFilter;
-    
-    // 5. 执行弹幕合并操作（如果启用）
-    if (danmakuMergeEnabled) {
-      const beforeMerge = allData.length;
-      allData = mergeSimilarDanmaku(allData, danmakuMergeWindow);
-      console.log(`[danmaku] 弹幕合并: ${beforeMerge} → ${allData.length} (窗口: ${danmakuMergeWindow}秒)`);
-    }
-    
-    // 6. 加载合并后的弹幕
-    await plugin.load(allData);
-    safeSet(plugin.config, 'visible', true);
-    if (typeof plugin.update === 'function') plugin.update();
-    
-    setDanmakuApplied(true);
-    
-    // 保存弹幕源到 localStorage
-    saveLoadedDanmakuSources(loadedDanmakuSources);
-    
-    const msg = blockedCount > 0
-      ? `已应用 ${loadedDanmakuSources.length} 个源，保留 ${allData.length} 条，屏蔽 ${blockedCount} 条`
-      : `已应用 ${loadedDanmakuSources.length} 个源，共 ${allData.length} 条弹幕`;
-    showPlayerNotice(msg, 2500);
+  const appendSource = (source: LoadedDanmakuSource, signal?: AbortSignal) => {
+    if (!signal || signal.aborted) return;
+    const sources = [...sourcesRef.current, source];
+    sourcesRef.current = sources;
+    setLoadedDanmakuSources(sources);
+    setDanmakuApplied(false);
+    saveLoadedDanmakuSources(sources);
   };
-  
-  // 当视频ID变化时，加载对应的弹幕源
-  useEffect(() => {
-    const loadDanmakuSourcesForCurrentVideo = () => {
-      try {
-        if (typeof window !== 'undefined') {
-          const key = getDanmakuSourcesKey();
-          const saved = localStorage.getItem(key);
-          if (saved) {
-            const sources = JSON.parse(saved);
-            console.log(`[danmaku] 从 localStorage 恢复弹幕源 (${key}):`, sources.length);
-            setLoadedDanmakuSources(sources);
-            setDanmakuApplied(false); // 重置应用状态
-          } else {
-            console.log(`[danmaku] 该视频暂无已保存的弹幕源 (${key})`);
-            setLoadedDanmakuSources([]);
-            setDanmakuApplied(false);
-          }
-        }
-      } catch (e) {
-        console.warn('[danmaku] 恢复弹幕源失败:', e);
-        setLoadedDanmakuSources([]);
-      }
-    };
-    
-    // 当视频source或id变化时重新加载
-    const source = searchParams.get('source') || currentSource;
-    const id = searchParams.get('id') || currentId;
-    if (source && id) {
-      loadDanmakuSourcesForCurrentVideo();
-    }
-  }, [searchParams, currentSource, currentId]);
-  
-  // 页面加载时自动恢复并应用弹幕源
-  useEffect(() => {
-    // 延迟执行，确保播放器已初始化
-    const timer = setTimeout(() => {
-      if (loadedDanmakuSources.length > 0 && !danmakuApplied) {
-        console.log('[danmaku] 检测到已保存的弹幕源，自动应用...');
-        applyAllDanmakuSources();
-      }
-    }, 2000);
-    
-    return () => clearTimeout(timer);
-  }, [loadedDanmakuSources]); // 依赖 loadedDanmakuSources，当其变化时重新执行
   
   // 拖放弹幕文件加载功能
   useEffect(() => {
@@ -394,13 +333,14 @@ function PlayPageClient() {
         return;
       }
 
+      const signal = uploadRef.current?.signal;
       try {
         showPlayerNotice(`正在加载弹幕文件: ${file.name}`, 2000);
         
         // 读取文件内容
         const text = await file.text();
         const data = await fetchDanmakuFromText(text);
-        
+        if (signal?.aborted) return;
         // 添加到弹幕源列表
         const newSource: LoadedDanmakuSource = {
           id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
@@ -410,9 +350,7 @@ function PlayPageClient() {
           data: data,
         };
         
-        const newSources = [...loadedDanmakuSources, newSource];
-        setLoadedDanmakuSources(newSources);
-        saveLoadedDanmakuSources(newSources);
+        appendSource(newSource, signal);
         
         showPlayerNotice(`已添加弹幕文件: ${file.name} (${data.length}条)`, 2500);
         console.log('[danmaku] 通过拖放添加弹幕文件:', file.name, data.length);
@@ -430,7 +368,7 @@ function PlayPageClient() {
       document.removeEventListener('dragover', handleDragOver);
       document.removeEventListener('drop', handleDrop);
     };
-  }, [loadedDanmakuSources]); // 依赖 loadedDanmakuSources 以获取最新状态
+  }, [sourceKey]);
   
   // 弹幕优化：密度限制与关键词屏蔽
   const [danmakuLimitPerSec, setDanmakuLimitPerSec] = useState<number>(() => {
@@ -462,7 +400,7 @@ function PlayPageClient() {
         ? localStorage.getItem('danmaku_max_total')
         : null;
       const n = v ? Number(v) : 20000; // 默认最多2万条
-      return Number.isFinite(n) && n > 0 ? n : 20000;
+      return Number.isSafeInteger(n) && n >= 0 ? n : 20000;
     } catch {
       return 20000;
     }
@@ -490,8 +428,9 @@ function PlayPageClient() {
       return 5;
     }
   });
-  // 当插件未就绪时暂存待加载的数据源（URL 解析为数组后再存）；同样记录最近一次成功加载的数据源
-  const pendingDanmakuDataRef = useRef<any[] | null>(null);
+  // Menu callbacks persist across renders. Always read the latest preferences.
+  const preferences = useRef({ keywords: danmakuKeywords, limit: danmakuLimitPerSec,
+    maximum: danmakuMaxTotal, merge: danmakuMergeEnabled, window: danmakuMergeWindow });
   const lastDanmakuDataRef = useRef<any[] | null>(null);
 
   // 弹幕加载历史记录
@@ -520,8 +459,8 @@ function PlayPageClient() {
     }
 
     // 其次使用 source + id（直接播放页面）
-    const source = searchParams.get('source');
-    const id = searchParams.get('id');
+    const source = currentSource || searchParams.get('source');
+    const id = currentId || searchParams.get('id');
     if (source && id) {
       return `series_${source}_${id}`;
     }
@@ -551,8 +490,8 @@ function PlayPageClient() {
     }
 
     // 再次使用 source + id（直接播放页面）
-    const source = searchParams.get('source');
-    const id = searchParams.get('id');
+    const source = currentSource || searchParams.get('source');
+    const id = currentId || searchParams.get('id');
     if (source && id) {
       const episode = getCurrentEpisode();
       return `video_${source}_${id}_ep${episode}`;
@@ -667,12 +606,11 @@ function PlayPageClient() {
     timestamp: number;
   }
   
-  const saveBatchDanmakuConfig = async (files: File[]) => {
+  const saveBatchDanmakuConfig = async (files: File[], signal: AbortSignal) => {
     try {
       const seriesKey = getSeriesKey();
       if (!seriesKey) {
-        console.log('[danmaku] 无法确定剧集标识，不保存批量配置');
-        return;
+        throw new Error('无法确定剧集标识');
       }
       
       // 读取所有文件内容
@@ -683,6 +621,12 @@ function PlayPageClient() {
         }))
       );
       
+      signal.throwIfAborted();
+      for (const file of fileContents) {
+        if (!timedComments(parseDanmakuText(file.content), 0).length) {
+          throw new Error('未找到有效弹幕：' + file.name);
+        }
+      }
       const config: BatchDanmakuConfig = {
         files: fileContents,
         timestamp: Date.now(),
@@ -695,6 +639,7 @@ function PlayPageClient() {
       console.log('[danmaku] 已保存批量弹幕配置', { seriesKey, count: files.length });
     } catch (e) {
       console.warn('[danmaku] 保存批量弹幕配置失败', e);
+      throw e;
     }
   };
   
@@ -806,16 +751,6 @@ function PlayPageClient() {
     return null;
   };
 
-  // 同步弹幕插件属性时加判空保护
-  const safeSet = (obj: any, key: string, value: any) => {
-    if (obj && typeof obj === 'object') {
-      try {
-        obj[key] = value;
-      } catch (e) {
-        console.warn('同步弹幕插件属性失败', key, e);
-      }
-    }
-  };
   const showPlayerNotice = (text: string, duration = 2400) => {
     try {
       const art: any = artPlayerRef.current as any;
@@ -1070,32 +1005,6 @@ function PlayPageClient() {
     return num.toString().split('').map(digit => subscriptMap[digit] || digit).join('');
   };
 
-  // 强制清空所有弹幕DOM元素的通用函数(只删除弹幕内容,不删除控制UI)
-  const clearAllDanmakuDOM = (): number => {
-    if (!artRef.current) return 0;
-    
-    let cleared = 0;
-    
-    // 只查找弹幕渲染容器,不包括控制按钮
-    // artplayer-plugin-danmuku 的弹幕通常渲染在特定的容器内
-    const danmakuContainer = artRef.current.querySelector('.art-danmaku');
-    
-    if (danmakuContainer) {
-      // 只删除容器内的直接子元素(弹幕item),不删除容器本身和控制UI
-      const items = danmakuContainer.querySelectorAll('div[style*="position"]');
-      items.forEach(item => {
-        // 确保是弹幕元素(有定位样式且有文本内容)
-        const style = item.getAttribute('style') || '';
-        if (style.includes('position') && item.textContent && item.textContent.trim()) {
-          item.remove();
-          cleared++;
-        }
-      });
-    }
-    
-    return cleared;
-  };
-
   // 弹幕合并：合并一段时间窗口内完全相同的弹幕
   const mergeSimilarDanmaku = (danmakuList: any[], windowSeconds: number = 5): any[] => {
     if (!danmakuList || danmakuList.length === 0) return [];
@@ -1225,238 +1134,52 @@ function PlayPageClient() {
 
   // 从 URL 加载并解析为数组
   // 从URL获取弹幕数据（仅获取数据，不加载到播放器）
-  const fetchDanmakuFromUrl = async (url: string): Promise<any[]> => {
+  const fetchDanmakuFromUrl = async (url: string, signal?: AbortSignal): Promise<any[]> => {
     if (!url) throw new Error('URL为空');
-    const r = await fetch(url, { cache: 'no-store' });
+    const timeout = AbortSignal.timeout(15000);
+    const r = await fetch(url, { cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!r.ok) {
       const msg = await r.text().catch(() => '');
       throw new Error(`请求失败 ${r.status}: ${msg.slice(0, 120)}`);
     }
     const text = await r.text();
-    let data = parseDanmakuText(text);
-    const originalTotal = data.length;
-    console.log('[danmaku] 解析弹幕', { url, dataLen: data.length });
-    if (!data.length) throw new Error('弹幕解析为空');
-
-    // 性能优化：大量弹幕时智能采样
-    if (data.length > danmakuMaxTotal) {
-      console.warn(`[danmaku] 弹幕数量过多 (${data.length}条)，启用智能采样至 ${danmakuMaxTotal} 条`);
-      
-      const sampleRatio = danmakuMaxTotal / data.length;
-      const sampled: any[] = [];
-      
-      const timeGroups = new Map<number, any[]>();
-      data.forEach(item => {
-        const timeKey = Math.floor((item.time || 0) / 10);
-        if (!timeGroups.has(timeKey)) timeGroups.set(timeKey, []);
-        timeGroups.get(timeKey)!.push(item);
-      });
-      
-      timeGroups.forEach((group) => {
-        const keepCount = Math.max(1, Math.ceil(group.length * sampleRatio));
-        const shuffled = group.sort(() => Math.random() - 0.5);
-        sampled.push(...shuffled.slice(0, keepCount));
-      });
-      
-      data = sampled.sort((a, b) => (a.time || 0) - (b.time || 0));
-      
-      showPlayerNotice(
-        `弹幕过多已优化：原始 ${originalTotal.toLocaleString()} 条 → 采样 ${data.length.toLocaleString()} 条`,
-        3000
-      );
-    }
-
-    return data;
+    return fetchDanmakuFromText(text);
   };
 
-  // 从文本内容获取弹幕数据（用于本地文件，仅获取数据不加载）
   const fetchDanmakuFromText = async (text: string): Promise<any[]> => {
-    let data = parseDanmakuText(text);
-    const originalTotal = data.length;
-    console.log('[danmaku] 解析本地弹幕', { dataLen: data.length });
+    const data = timedComments(parseDanmakuText(text), 0);
     if (!data.length) throw new Error('弹幕解析为空');
-
-    // 性能优化：大量弹幕时智能采样
-    if (data.length > danmakuMaxTotal) {
-      console.warn(`[danmaku] 弹幕数量过多 (${data.length}条)，启用智能采样至 ${danmakuMaxTotal} 条`);
-      
-      const sampleRatio = danmakuMaxTotal / data.length;
-      const sampled: any[] = [];
-      
-      const timeGroups = new Map<number, any[]>();
-      data.forEach(item => {
-        const timeKey = Math.floor((item.time || 0) / 10);
-        if (!timeGroups.has(timeKey)) timeGroups.set(timeKey, []);
-        timeGroups.get(timeKey)!.push(item);
-      });
-      
-      timeGroups.forEach((group) => {
-        const keepCount = Math.max(1, Math.ceil(group.length * sampleRatio));
-        const shuffled = group.sort(() => Math.random() - 0.5);
-        sampled.push(...shuffled.slice(0, keepCount));
-      });
-      
-      data = sampled.sort((a, b) => (a.time || 0) - (b.time || 0));
-      
-      showPlayerNotice(
-        `本地弹幕过多已优化：原始 ${originalTotal.toLocaleString()} 条 → 采样 ${data.length.toLocaleString()} 条`,
-        3000
-      );
-    }
-
-    return data;
+    return sampleComments(data, preferences.current.maximum);
   };
 
-  // 兼容旧代码的函数（直接加载弹幕，不经过源列表）
-  const loadDanmakuFromUrl = async (url: string) => {
-    const data = await fetchDanmakuFromUrl(url);
+  // Keep unfiltered data for reversible filtering and cumulative timeline adjustments.
+  const renderComments = async (data: any[], signal?: AbortSignal) => {
     const plugin = getDanmakuPlugin();
-    if (plugin && typeof plugin.load === 'function') {
-      await plugin.load([]);
-      await clearAllDanmakuDOM();
-      await new Promise(resolve => setTimeout(resolve, 50));
-      await plugin.load(data);
-      safeSet(plugin.config, 'visible', true);
-      if (typeof plugin.update === 'function') plugin.update();
-      showPlayerNotice(`弹幕已加载：${data.length} 条`, 2000);
-      setDanmakuApplied(true);
-    }
+    if (!plugin || signal?.aborted) return false;
+    lastDanmakuDataRef.current = data;
+    const { keywords, limit, maximum, merge, window } = preferences.current;
+    const ordered = timedComments(data, offsetRef.current);
+    const filtered = sampleComments(ordered, maximum).filter(buildDanmakuFilter(keywords, limit));
+    const items = merge ? mergeSimilarDanmaku(filtered, window) : filtered;
+    return replaceComments(plugin, items, signal);
   };
 
-  const loadDanmakuFromText = async (text: string) => {
-    const data = await fetchDanmakuFromText(text);
-    const plugin = getDanmakuPlugin();
-    if (plugin && typeof plugin.load === 'function') {
-      await plugin.load([]);
-      await clearAllDanmakuDOM();
-      await new Promise(resolve => setTimeout(resolve, 50));
-      await plugin.load(data);
-      safeSet(plugin.config, 'visible', true);
-      if (typeof plugin.update === 'function') plugin.update();
-      showPlayerNotice(`弹幕已加载：${data.length} 条`, 2000);
-      setDanmakuApplied(true);
-    }
-  };
-
-  // 重新以当前过滤规则加载上一次弹幕源
-  const reloadDanmakuWithFilter = async (keywords?: string, limitPerSec?: number): Promise<string> => {
-    const data = lastDanmakuDataRef.current || pendingDanmakuDataRef.current;
-    if (!data || !Array.isArray(data) || data.length === 0) {
-      console.warn('[danmaku] 无可用弹幕数据,跳过重载');
-      return '无弹幕源';
-    }
-    
-    console.log(`[danmaku] ===== 开始重新加载弹幕 =====`);
-    console.log(`[danmaku] 原始数据条数: ${data.length}`);
-    
-    // 暂停视频,防止在清空和加载期间弹幕继续滚动
-    const wasPlaying = artPlayerRef.current && !artPlayerRef.current.paused;
-    const currentTime = artPlayerRef.current?.currentTime || 0;
-    
-    if (wasPlaying && artPlayerRef.current) {
-      artPlayerRef.current.pause();
-      console.log('[danmaku] 暂停视频以重新加载弹幕');
-    }
-    
+  const reloadDanmakuWithFilter = async () => {
+    const data = lastDanmakuDataRef.current;
+    if (!data) return;
     try {
-      const plugin = getDanmakuPlugin();
-      if (plugin) {
-        // 直接使用 lastDanmakuDataRef 中的数据(已经在初始加载时应用了合并)
-        // 这里只需要应用新的过滤规则
-        const processedData = [...data];
-        
-        // 手动应用过滤器,使用传入的参数或当前状态
-        const filter = buildDanmakuFilter(keywords, limitPerSec);
-        const beforeCount = processedData.length;
-        const filteredData = processedData.filter(filter);
-        const afterCount = filteredData.length;
-        const blockedCount = beforeCount - afterCount;
+      if (await renderComments(data)) showPlayerNotice('弹幕设置已应用', 1500);
+    } catch {
+      showPlayerNotice('弹幕更新失败，请重新加载', 2000);
+    }
+  };
 
-        console.log('[danmaku] 过滤统计:', {
-          原始: beforeCount,
-          保留: afterCount,
-          屏蔽: blockedCount,
-          关键词: keywords ?? danmakuKeywords,
-          密度限制: limitPerSec ?? danmakuLimitPerSec,
-        });
-
-        // 清空并重新加载弹幕
-        try {
-          console.log('[danmaku] 清空旧弹幕...');
-          
-          // 新策略:强制清空所有弹幕DOM元素
-          // 步骤1: 先加载空数组清空插件数据
-          await plugin.load([]);
-          console.log('[danmaku] 插件数据已清空');
-          
-          // 步骤2: 使用通用函数清除所有弹幕DOM
-          const cleared = clearAllDanmakuDOM();
-          if (cleared > 0) {
-            console.log(`[danmaku] 强制清除了 ${cleared} 个DOM元素`);
-          }
-          
-          // 步骤3: 等待确保清除完成
-          await new Promise(resolve => setTimeout(resolve, 100));
-          
-          console.log('[danmaku] 清空完成');
-        } catch (e: any) {
-          console.error('[danmaku] 清空失败:', e?.message || e);
-        }
-
-        // 加载过滤后的数据
-        console.log('[danmaku] 开始加载新弹幕数据:', filteredData.length, '条');
-        await plugin.load(filteredData);
-        
-        // 显示弹幕
-        if (typeof plugin.show === 'function') {
-          plugin.show();
-          console.log('[danmaku] 显示弹幕');
-        }
-        
-        // 更新插件
-        if (typeof plugin.update === 'function') {
-          plugin.update();
-          console.log('[danmaku] 更新插件');
-        }
-
-        const msg =
-          blockedCount > 0
-            ? `弹幕过滤已应用：保留 ${afterCount} 条，屏蔽 ${blockedCount} 条`
-            : `弹幕过滤已应用：共 ${afterCount} 条`;
-        showPlayerNotice(msg, 2500);
-        
-        // 恢复播放状态
-        if (wasPlaying && artPlayerRef.current) {
-          // 确保时间没有变化
-          if (Math.abs(artPlayerRef.current.currentTime - currentTime) > 0.5) {
-            artPlayerRef.current.currentTime = currentTime;
-          }
-          // 延迟恢复播放,确保弹幕加载完成
-          setTimeout(() => {
-            if (artPlayerRef.current) {
-              artPlayerRef.current.play().catch((e: any) => console.warn('[danmaku] 恢复播放失败', e));
-              console.log('[danmaku] 恢复视频播放');
-            }
-          }, 200);
-        }
-        
-        console.log('[danmaku] ===== 弹幕重新加载完成 =====');
-        
-        return '已应用并重载';
-      }
-      pendingDanmakuDataRef.current = data;
-      return '插件未就绪，稍后自动应用';
-    } catch (e: any) {
-      console.error('重载弹幕失败', e);
-      const msg = e?.message || '重载失败';
-      triggerGlobalError(msg);
-      
-      // 即使失败也尝试恢复播放
-      if (wasPlaying && artPlayerRef.current) {
-        artPlayerRef.current.play().catch(() => {});
-      }
-      
-      return '失败';
+  const applyAllDanmakuSources = async (signal?: AbortSignal) => {
+    if (!loadedDanmakuSources.length) return;
+    const data = loadedDanmakuSources.flatMap(source => source.data);
+    if (await renderComments(data, signal)) {
+      setDanmakuApplied(true);
+      getDanmakuPlugin()?.show();
     }
   };
 
@@ -2205,9 +1928,7 @@ function PlayPageClient() {
       setVideoTitle(detailData.title || videoTitleRef.current);
       setVideoCover(detailData.poster);
       setDetail(detailData);
-      if (currentEpisodeIndex >= detailData.episodes.length) {
-        setCurrentEpisodeIndex(0);
-      }
+      setCurrentEpisodeIndex(index => index >= 0 && index < detailData.episodes.length ? index : 0);
 
       // 规范URL参数
       const newUrl = new URL(window.location.href);
@@ -2246,6 +1967,8 @@ function PlayPageClient() {
           const targetTime = record.play_time;
 
           // 更新当前选集索引
+          if (!Number.isInteger(targetIndex) || targetIndex < 0 ||
+              (detailRef.current && targetIndex >= detailRef.current.episodes.length)) return;
           if (targetIndex !== currentEpisodeIndex) {
             setCurrentEpisodeIndex(targetIndex);
           }
@@ -2388,7 +2111,6 @@ function PlayPageClient() {
       
       // 清空弹幕数据引用,避免上一集的数据残留
       lastDanmakuDataRef.current = null;
-      pendingDanmakuDataRef.current = null;
       console.log('[danmaku] 切换剧集,已清空弹幕数据');
       
       setCurrentEpisodeIndex(episodeNumber);
@@ -2405,7 +2127,6 @@ function PlayPageClient() {
       
       // 清空弹幕数据引用
       lastDanmakuDataRef.current = null;
-      pendingDanmakuDataRef.current = null;
       console.log('[danmaku] 切换到上一集,已清空弹幕数据');
       
       setCurrentEpisodeIndex(idx - 1);
@@ -2422,7 +2143,6 @@ function PlayPageClient() {
       
       // 清空弹幕数据引用
       lastDanmakuDataRef.current = null;
-      pendingDanmakuDataRef.current = null;
       console.log('[danmaku] 切换到下一集,已清空弹幕数据');
       
       setCurrentEpisodeIndex(idx + 1);
@@ -2745,6 +2465,7 @@ function PlayPageClient() {
 
     try {
       // 创建新的播放器实例
+      danmakuPluginRef.current = null;
       Artplayer.PLAYBACK_RATE = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
       Artplayer.USE_RAF = true;
 
@@ -2785,13 +2506,12 @@ function PlayPageClient() {
         // 直接在构造时安装弹幕插件，避免实例上无 use 方法
         plugins: [
           artplayerPluginDanmuku({
-            danmuku: '',
+            danmuku: [],
             speed: 5,
             opacity: 1,
             fontSize: 25,
             synchronousPlayback: true,
-            visible: danmakuEnabled,
-            offset: danmakuOffset,
+            visible: true,
             useWorker: true, // 启用 Web Worker 提高性能
           } as any),
         ],
@@ -3001,7 +2721,7 @@ function PlayPageClient() {
             tooltip: '弹幕设置',
             // @ts-ignore: style is supported by Artplayer controls
             style: {
-              color: danmakuEnabled ? '#00aeec' : '#fff',
+              color: '#fff',
             },
             mounted: function (element: HTMLElement) {
               const wrapper = element.querySelector(
@@ -3076,68 +2796,23 @@ function PlayPageClient() {
 
                 switch (action) {
                   case 'load':
-                    if (!danmakuEnabled) setDanmakuEnabled(true);
                     setDanmakuPanelOpen(true);
                     break;
 
-                  case 'offset-left-1': {
-                    const newOffset = danmakuOffset - 1;
-                    setDanmakuOffset(newOffset);
-                    const plugin = getDanmakuPlugin();
-                    if (plugin) {
-                      plugin.config.offset = newOffset;
-                      if (typeof plugin.update === 'function') {
-                        plugin.update();
-                      }
-                      showPlayerNotice(`弹幕对轴：${newOffset}秒`, 1500);
-                    }
-                    break;
-                  }
-
-                  case 'offset-left-5': {
-                    const newOffset = danmakuOffset - 5;
-                    setDanmakuOffset(newOffset);
-                    const plugin = getDanmakuPlugin();
-                    if (plugin) {
-                      plugin.config.offset = newOffset;
-                      if (typeof plugin.update === 'function') {
-                        plugin.update();
-                      }
-                      showPlayerNotice(`弹幕对轴：${newOffset}秒`, 1500);
-                    }
-                    break;
-                  }
-
-                  case 'offset-right-1': {
-                    const newOffset = danmakuOffset + 1;
-                    setDanmakuOffset(newOffset);
-                    const plugin = getDanmakuPlugin();
-                    if (plugin) {
-                      plugin.config.offset = newOffset;
-                      if (typeof plugin.update === 'function') {
-                        plugin.update();
-                      }
-                      showPlayerNotice(`弹幕对轴：${newOffset}秒`, 1500);
-                    }
-                    break;
-                  }
-
+                  case 'offset-left-1':
+                  case 'offset-left-5':
+                  case 'offset-right-1':
                   case 'offset-right-5': {
-                    const newOffset = danmakuOffset + 5;
-                    setDanmakuOffset(newOffset);
-                    const plugin = getDanmakuPlugin();
-                    if (plugin) {
-                      plugin.config.offset = newOffset;
-                      if (typeof plugin.update === 'function') {
-                        plugin.update();
-                      }
-                      showPlayerNotice(`弹幕对轴：${newOffset}秒`, 1500);
-                    }
+                    const step = action.endsWith('-5') ? 5 : 1;
+                    offsetRef.current += action.includes('left') ? -step : step;
+                    await reloadDanmakuWithFilter();
+                    artPlayerRef.current?.video.dispatchEvent(new Event('danmakuoffset'));
+                    showPlayerNotice(`弹幕对轴：${offsetRef.current}秒`, 1500);
                     break;
                   }
 
                   case 'keywords': {
-                    const currentKeywords = danmakuKeywords
+                    const currentKeywords = preferences.current.keywords
                       .split(/[,\n;\s]+/)
                       .filter(Boolean)
                       .join(', ');
@@ -3145,7 +2820,7 @@ function PlayPageClient() {
                       ? `当前屏蔽关键词：\n${currentKeywords}\n\n请修改关键词（用逗号/空格/分号/换行分隔）：`
                       : '请输入要屏蔽的关键词（用逗号/空格/分号/换行分隔）：';
 
-                    const keywords = await showInputDialog(promptText, danmakuKeywords);
+                    const keywords = await showInputDialog(promptText, preferences.current.keywords);
                     if (keywords === null) break; // 用户取消
                     
                     // 立即更新状态
@@ -3157,7 +2832,8 @@ function PlayPageClient() {
                     }
 
                     // 直接使用新值重新加载弹幕(不依赖状态更新)
-                    await reloadDanmakuWithFilter(keywords, danmakuLimitPerSec);
+                    preferences.current.keywords = keywords;
+                    await reloadDanmakuWithFilter();
                     
                     if (!keywords.trim()) {
                       showPlayerNotice('已清空关键词屏蔽', 1500);
@@ -3168,7 +2844,7 @@ function PlayPageClient() {
                   case 'density': {
                     const val = await showInputDialog(
                       '每秒最大弹幕数(0 表示不限)',
-                      String(danmakuLimitPerSec)
+                      String(preferences.current.limit)
                     );
                     if (val === null) break; // 用户取消
                     
@@ -3181,18 +2857,21 @@ function PlayPageClient() {
                     }
                     
                     // 直接使用新值重新加载弹幕(不依赖状态更新)
-                    await reloadDanmakuWithFilter(danmakuKeywords, n);
+                    preferences.current.limit = n;
+                    await reloadDanmakuWithFilter();
                     break;
                   }
 
                   case 'max-total': {
                     const val = await showInputDialog(
                       '最大弹幕总数限制\n超过此数量将智能采样\n(建议: 5000-50000, 0表示不限)',
-                      String(danmakuMaxTotal)
+                      String(preferences.current.maximum)
                     );
                     if (val === null) break; // 用户取消
                     
-                    const n = Math.max(0, Number(val) || 20000);
+                    const n = Math.max(0, Math.floor(Number(val)));
+                    if (!Number.isSafeInteger(n)) break;
+                    preferences.current.maximum = n;
                     setDanmakuMaxTotal(n);
                     try {
                       localStorage.setItem('danmaku_max_total', String(n));
@@ -3229,11 +2908,10 @@ function PlayPageClient() {
                       localStorage.setItem('danmaku_merge_enabled', String(newState));
                       console.log('[danmaku] 弹幕合并状态已切换:', currentState, '->', newState);
                       
-                      // 刷新页面以应用新状态
-                      showPlayerNotice(`弹幕合并已${newState ? '开启' : '关闭'}，正在刷新页面...`, 1500);
-                      setTimeout(() => {
-                        window.location.reload();
-                      }, 500);
+                      preferences.current.merge = newState;
+                      setDanmakuMergeEnabled(newState);
+                      target.textContent = '弹幕合并: ' + (newState ? '已开启' : '已关闭');
+                      await reloadDanmakuWithFilter();
                     } catch (e) {
                       console.error('[DanmuTV] 保存弹幕合并开关失败:', e);
                       showPlayerNotice('切换失败', 1500);
@@ -3244,7 +2922,7 @@ function PlayPageClient() {
                   case 'merge-window': {
                     const val = await showInputDialog(
                       '合并窗口时长（秒）\n在此时间内的相同弹幕将被合并',
-                      String(danmakuMergeWindow)
+                      String(preferences.current.window)
                     );
                     if (val === null) break;
                     
@@ -3253,18 +2931,11 @@ function PlayPageClient() {
                       localStorage.setItem('danmaku_merge_window', String(n));
                       console.log('[danmaku] 合并窗口已设置为:', n, '秒');
                       
-                      // 检查合并是否开启
-                      const mergeEnabled = localStorage.getItem('danmaku_merge_enabled') === 'true';
-                      if (mergeEnabled) {
-                        // 如果合并已开启,刷新页面以应用新窗口
-                        showPlayerNotice(`合并窗口已设置为 ${n} 秒，正在刷新页面...`, 1500);
-                        setTimeout(() => {
-                          window.location.reload();
-                        }, 500);
-                      } else {
-                        // 如果合并未开启,仅提示设置成功
-                        showPlayerNotice(`合并窗口已设置为 ${n} 秒`, 1500);
-                      }
+                      preferences.current.window = n;
+                      setDanmakuMergeWindow(n);
+                      target.textContent = `合并窗口时长（${n}秒）`;
+                      if (preferences.current.merge) await reloadDanmakuWithFilter();
+                      showPlayerNotice(`合并窗口已设置为 ${n} 秒`, 1500);
                     } catch (e) {
                       console.error('[DanmuTV] 保存合并窗口失败:', e);
                       showPlayerNotice('设置失败', 1500);
@@ -3313,34 +2984,16 @@ function PlayPageClient() {
           
           // 监听 Electron 全屏状态变化，同步到播放器 UI
           if ((window as any).electronAPI.onFullScreenChange) {
-            (window as any).electronAPI.onFullScreenChange((isFullScreen: boolean) => {
+            const unsubscribe = (window as any).electronAPI.onFullScreenChange((isFullScreen: boolean) => {
               // 更新播放器的全屏状态显示（不触发实际全屏切换）
               if (artPlayerRef.current) {
                 artPlayerRef.current.fullscreen = isFullScreen;
               }
             });
+            if (typeof unsubscribe === 'function') artPlayerRef.current.on('destroy', unsubscribe);
           }
         }
         
-        // 插件 ready 后兜底重试 pending 弹幕
-        if (pendingDanmakuDataRef.current) {
-          const plugin = getDanmakuPlugin();
-          if (plugin && typeof plugin.load === 'function') {
-            try {
-              plugin.load(pendingDanmakuDataRef.current);
-              showPlayerNotice(
-                `弹幕已加载：${pendingDanmakuDataRef.current.length} 条`,
-                2600
-              );
-              pendingDanmakuDataRef.current = null;
-              console.log('[danmaku] ready 钩子兜底重试成功');
-            } catch (e) {
-              console.error('[danmaku] ready 钩子兜底重试失败', e);
-            }
-          } else {
-            console.warn('[danmaku] 兜底重试时插件依然未获取到');
-          }
-        }
       });
 
       artPlayerRef.current.on('video:volumechange', () => {
@@ -3479,260 +3132,150 @@ function PlayPageClient() {
         );
       }
 
-      // 获取弹幕插件实例并同步设置
-      try {
-        const pluginInst = getDanmakuPlugin();
-        danmakuPluginRef.current = pluginInst;
-        if (pluginInst) {
-          pluginInst.config.visible = danmakuEnabled;
-          pluginInst.config.offset = danmakuOffset;
-          if (typeof pluginInst.update === 'function') pluginInst.update();
-          if (pendingDanmakuDataRef.current) {
-            try {
-              pluginInst.load(pendingDanmakuDataRef.current);
-              showPlayerNotice(
-                `弹幕已加载：${pendingDanmakuDataRef.current.length} 条`,
-                2600
-              );
-            } catch (e) {
-              console.error('延迟加载弹幕失败', e);
-              triggerGlobalError('延迟加载弹幕失败');
-            }
-            pendingDanmakuDataRef.current = null;
-          }
-        } else {
-          // 若此时还未获取到，延时再取一次
-          setTimeout(() => {
-            const p2 = getDanmakuPlugin();
-            danmakuPluginRef.current = p2;
-            if (p2) {
-              p2.config.visible = danmakuEnabled;
-              p2.config.offset = danmakuOffset;
-              if (typeof p2.update === 'function') p2.update();
-              if (pendingDanmakuDataRef.current) {
-                try {
-                  p2.load(pendingDanmakuDataRef.current);
-                  showPlayerNotice(
-                    `弹幕已加载：${pendingDanmakuDataRef.current.length} 条`,
-                    2600
-                  );
-                } catch (e) {
-                  console.error('延迟加载弹幕失败', e);
-                  triggerGlobalError('延迟加载弹幕失败');
-                }
-                pendingDanmakuDataRef.current = null;
-              }
-            }
-          }, 0);
-        }
-      } catch (e) {
-        console.warn('同步弹幕插件失败', e);
-      }
+      danmakuPluginRef.current = getDanmakuPlugin();
     } catch (err) {
       console.error('创建播放器失败:', err);
       setError('播放器初始化失败');
     }
   }, [Artplayer, Hls, artplayerPluginDanmuku, videoUrl, loading, blockAdEnabled]);
 
-  // 当组件卸载时清理定时器
+  // Release HLS and the danmaku worker when leaving the play page.
   useEffect(() => {
     return () => {
-      if (saveIntervalRef.current) {
-        clearInterval(saveIntervalRef.current);
-      }
+      const player = artPlayerRef.current;
+      player?.video?.hls?.destroy();
+      player?.destroy();
+      artPlayerRef.current = null;
+      danmakuPluginRef.current = null;
     };
   }, []);
 
-  // 当开关变化时,同步插件的可见性
   useEffect(() => {
-    const plugin = getDanmakuPlugin();
-    if (plugin) {
-      plugin.config.visible = danmakuEnabled;
-      if (typeof plugin.update === 'function') {
-        plugin.update();
-      }
-    }
-  }, [danmakuEnabled]);
+    offsetRef.current = 0;
+  }, [sourceKey]);
 
-  // 当偏移变化时，同步到插件
-  useEffect(() => {
-    const plugin = getDanmakuPlugin();
-    if (plugin) {
-      plugin.config.offset = danmakuOffset;
-      if (typeof plugin.update === 'function') {
-        plugin.update();
-      }
-      console.log(`[danmaku] offset 已同步: ${danmakuOffset}秒`);
-    }
-  }, [danmakuOffset]);
-
-  // 自动加载弹幕历史记录
-  useEffect(() => {
-    // 确保播放器已初始化
-    if (!artPlayerRef.current) {
-      console.log('[danmaku] 播放器未初始化，等待...');
-      return;
-    }
-
-    // 自动加载弹幕
-    const autoLoad = async () => {
-      console.log('[danmaku] autoLoad 触发', {
-        isFirstLoad: isFirstLoadRef.current,
-        currentEpisodeIndex,
-      });
-
-      // 首次进入不清空弹幕，后续切集时才清空
-      if (!isFirstLoadRef.current) {
-        // 首先强制清空当前弹幕（每次切换集数都清空）
-        const plugin = getDanmakuPlugin();
-        if (plugin) {
-          try {
-            console.log(
-              '[danmaku] 切换集数，清空弹幕（使用官方API）',
-              currentEpisodeIndex
-            );
-
-            // 使用官方推荐的方式：config + load 组合
-            plugin.config({
-              danmuku: [], // 空数组表示清空弹幕库
-            });
-            plugin.load(); // 加载空弹幕库，实现清空效果
-
-            // 清空历史数据引用
-            lastDanmakuDataRef.current = null;
-
-            console.log('[danmaku] 弹幕库已切换为空');
-          } catch (e) {
-            console.warn('[danmaku] 清空弹幕失败', e);
-          }
-        }
-      } else {
-        // 标记首次加载完成
-        isFirstLoadRef.current = false;
-        console.log('[danmaku] 首次进入，准备加载弹幕');
-      }
-
+  // Resolve legacy manual settings in priority order. Never let a delayed
+  // response from an old episode write into the current player.
+  const restoreManual = async (signal: AbortSignal) => {
+    const file = loadBatchDanmakuConfig()?.files?.[currentEpisodeIndex];
+    if (file?.content) {
       try {
-        // 优先检查批量弹幕配置（多文件上传）
-        const batchConfig = loadBatchDanmakuConfig();
-        if (batchConfig && Array.isArray(batchConfig.files) && batchConfig.files.length > 0) {
-          const currentEp = getCurrentEpisode();
-          const fileIndex = currentEp - 1; // 集数从1开始，数组从0开始
-          
-          if (fileIndex >= 0 && fileIndex < batchConfig.files.length) {
-            const fileData = batchConfig.files[fileIndex];
-            console.log('[danmaku] 检测到批量弹幕配置，自动加载', {
-              currentEp,
-              fileIndex,
-              fileName: fileData.name,
-              totalFiles: batchConfig.files.length,
-            });
-            
-            try {
-              await loadDanmakuFromText(fileData.content);
-              setDanmakuEnabled(true);
-              console.log('[danmaku] 批量弹幕自动加载成功');
-              return;
-            } catch (e) {
-              console.warn('[danmaku] 批量弹幕加载失败，尝试其他方式', e);
-            }
-          } else {
-            console.log('[danmaku] 当前集数超出批量弹幕范围', {
-              currentEp,
-              fileIndex,
-              totalFiles: batchConfig.files.length,
-            });
-          }
-        }
-        
-        // 其次检查剧集配置（适用于同一剧的不同集）
-        const seriesConfig = loadSeriesDanmakuConfig();
-        if (seriesConfig) {
-          const currentEp = getCurrentEpisode();
-          const videoKey = getVideoKey();
-          console.log('[danmaku] 检测到剧集配置，自动加载', {
-            seriesConfig,
-            currentEp,
-            videoKey,
-            currentEpisodeIndex,
-          });
-
-          let url = '';
-          if (seriesConfig.type === 'season_id') {
-            url = `/api/danmaku/bilibili?season_id=${encodeURIComponent(
-              seriesConfig.value
-            )}&ep=${encodeURIComponent(String(currentEp))}`;
-          } else if (seriesConfig.type === 'media_id') {
-            url = `/api/danmaku/bilibili?media_id=${encodeURIComponent(
-              seriesConfig.value
-            )}&ep=${encodeURIComponent(String(currentEp))}`;
-          }
-
-          if (url) {
-            await loadDanmakuFromUrl(url);
-            setDanmakuEnabled(true); // 自动开启弹幕
-            console.log('[danmaku] 剧集弹幕自动加载成功');
-            return;
-          }
-        }
-
-        // 其次检查单集历史记录
-        const history = loadDanmakuHistory();
-        const videoKey = getVideoKey();
-        const currentEp = getCurrentEpisode();
-
-        console.log('[danmaku] 检查单集历史记录', {
-          videoKey,
-          currentEp,
-          currentEpisodeIndex,
-          hasHistory: !!history,
-        });
-
-        if (!history) {
-          console.log('[danmaku] 无历史记录');
-          return;
-        }
-
-        console.log('[danmaku] 自动加载历史记录', history);
-
-        let url = '';
-        if (history.type === 'cid') {
-          url = `/api/danmaku/bilibili?cid=${encodeURIComponent(
-            history.value
-          )}`;
-        } else if (history.type === 'bv') {
-          url = `/api/danmaku/bilibili?bv=${encodeURIComponent(
-            history.value
-          )}&p=${encodeURIComponent(String(history.p || 1))}`;
-        } else if (history.type === 'season_id') {
-          url = `/api/danmaku/bilibili?season_id=${encodeURIComponent(
-            history.value
-          )}&ep=${encodeURIComponent(String(history.ep || 1))}`;
-        } else if (history.type === 'media_id') {
-          url = `/api/danmaku/bilibili?media_id=${encodeURIComponent(
-            history.value
-          )}&ep=${encodeURIComponent(String(history.ep || 1))}`;
-        } else if (history.type === 'link') {
-          url = `/api/danmaku/bilibili?link=${encodeURIComponent(
-            history.value
-          )}`;
-        } else {
-          console.log('[danmaku] 不支持的历史记录类型:', history.type);
-          return;
-        }
-
-        await loadDanmakuFromUrl(url);
-        setDanmakuEnabled(true); // 自动开启弹幕
-        console.log('[danmaku] 历史记录弹幕自动加载成功');
-      } catch (e) {
-        console.warn('[danmaku] 自动加载失败', e);
+        return await fetchDanmakuFromText(file.content);
+      } catch {
+        // Try a saved series or single episode when the local entry is broken.
       }
-    };
+    }
+    const series = loadSeriesDanmakuConfig();
+    const history = loadDanmakuHistory();
+    const choices: (DanmakuHistory | null)[] = [
+      series ? { ...series, ep: getCurrentEpisode() } : null, history,
+    ];
+    for (const saved of choices) {
+      if (signal.aborted || !saved?.value ||
+          !['season_id','media_id','cid','bv','link','ep_id'].includes(saved.type)) continue;
+      const params = new URLSearchParams({ [saved.type]: saved.value });
+      if (saved.ep) params.set('ep', String(saved.ep));
+      if (saved.p) params.set('p', String(saved.p));
+      try {
+        return await fetchDanmakuFromUrl('/api/danmaku/bilibili?' + params, signal);
+      } catch {
+        if (signal.aborted) return null;
+      }
+    }
+    return null;
+  };
 
-    // 延迟一点时间等待播放器完全初始化
-    const timer = setTimeout(autoLoad, 1500);
-    return () => clearTimeout(timer);
-  }, [currentEpisodeIndex, artPlayerRef.current]); // 依赖集数变化和播放器初始化
+  const [autoOn, setAutoOn] = useState(true);
+  const [autoStatus, setAutoStatus] = useState('等待播放');
+  const [refreshAuto, setRefreshAuto] = useState(0);
+  useEffect(() => {
+    try { setAutoOn(localStorage.getItem('auto-danmaku') !== 'off'); } catch {}
+  }, []);
+
+  useEffect(() => {
+    const player = artPlayerRef.current;
+    const video = player?.video as HTMLVideoElement | undefined;
+    if (!video || loading || !videoUrl || !videoTitle || !totalEpisodes ||
+        sourceKey !== restoredKey || detail?.episodes[currentEpisodeIndex] !== videoUrl) return;
+    const plugin = getDanmakuPlugin();
+    if (!plugin) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const current = () => !signal.aborted && player === artPlayerRef.current;
+    const status = (s: string) => { if (current()) setAutoStatus(s); };
+    const render = async (data: any[]) => {
+      if (current()) await renderComments(data, signal);
+    };
+    async function start() {
+      if (!current() || !video) return;
+      status('正在匹配…');
+      try {
+        const duration = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
+        const response = await fetch('/api/danmaku/auto', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.any([signal, AbortSignal.timeout(15500)]),
+          body: JSON.stringify({ title: videoTitle, year: String(videoYear || '').match(/\d{4}/)?.[0] || '',
+            episode: episodeForMatch(detail?.type_name || '', totalEpisodes, currentEpisodeIndex), duration })
+        });
+        if (!response.ok) throw new Error('查询失败');
+        const { result } = await response.json();
+        if (!current()) return;
+        if (!result) { status('无确定匹配，可手动选择'); return; }
+        if (result.bili) {
+          try {
+            status('正在获取 B 站弹幕…');
+            const data = await fetchDanmakuFromUrl('/api/danmaku/bilibili?ep_id=' + result.bili,
+              AbortSignal.any([signal, AbortSignal.timeout(14000)]));
+            if (!current()) return;
+            await render(data);
+            status('B 站 · ' + data.length + ' 条');
+            return;
+          } catch {
+            if (!current()) return;
+            if (!result.qq) throw new Error('弹幕加载失败');
+          }
+        }
+        status('正在获取腾讯视频弹幕…');
+        await followTencent(result.qq, video, signal, render, status, () => offsetRef.current);
+      } catch { status('暂未获取，可重试'); }
+    }
+    let started = false;
+    const begin = () => {
+      if (started || !current() || video.readyState < 1 || !Number.isFinite(video.duration) || video.duration <= 0) return;
+      started = true;
+      void start();
+    };
+    let timer: number | undefined;
+    const prepare = async () => {
+      status('正在恢复弹幕…');
+      if (loadedDanmakuSources.length) {
+        await applyAllDanmakuSources(signal);
+        status('优先使用手动弹幕');
+        return;
+      }
+      const saved = await restoreManual(signal);
+      if (!current()) return;
+      if (saved) {
+        await render(saved);
+        status('已恢复历史弹幕');
+        return;
+      }
+      if (!autoOn) { status('已关闭'); return; }
+      status('等待视频信息');
+      timer = window.setTimeout(begin, 350);
+      video!.addEventListener('loadedmetadata', begin, { signal });
+      video!.addEventListener('durationchange', begin, { signal });
+    };
+    void prepare().catch(() => status('弹幕加载失败，可重试'));
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      lastDanmakuDataRef.current = null;
+      if (player === artPlayerRef.current) void replaceComments(plugin, []).catch(() => {});
+    };
+  }, [autoOn, refreshAuto, videoTitle, videoYear, totalEpisodes, currentEpisodeIndex,
+      sourceKey, restoredKey, videoUrl, loading, Artplayer, Hls, artplayerPluginDanmuku,
+      loadedDanmakuSources, blockAdEnabled, detail?.type_name]);
 
   if (loading) {
     return (
@@ -3908,6 +3451,19 @@ function PlayPageClient() {
                 </span>
               )}
             </h1>
+            <div className="mt-2 flex flex-wrap items-center gap-3 text-sm">
+              <button type="button" aria-pressed={autoOn} className="rounded-full border px-3 py-1 text-green-700 dark:text-green-400"
+                title="开启后会向 360 影视查询片名，并获取 B 站或腾讯视频弹幕"
+                onClick={() => {
+                  try { localStorage.setItem('auto-danmaku', autoOn ? 'off' : 'on'); } catch {}
+                  setAutoOn(!autoOn);
+                }}>
+                自动弹幕 {autoOn ? '开' : '关'}
+              </button>
+              <span role="status" className="text-gray-600 dark:text-gray-300">{autoStatus}</span>
+              {autoOn && <button type="button" className="hover:underline" onClick={() => setRefreshAuto(n => n+1)}>重新匹配</button>}
+              <button type="button" className="hover:underline" onClick={() => setDanmakuPanelOpen(true)}>手动弹幕</button>
+            </div>
           </div>
           {/* 第二行：播放器和选集 */}
           <div className='space-y-2'>
@@ -4135,6 +3691,7 @@ function PlayPageClient() {
               {(() => {
                 // 添加弹幕源（不应用，仅添加到列表）
                 const handleAddDanmakuSource = async () => {
+                  const signal = uploadRef.current?.signal;
                   try {
                     setDanmakuLoading(true);
                     setDanmakuMsg(null);
@@ -4145,6 +3702,14 @@ function PlayPageClient() {
                     
                     // 处理本地文件
                     if (danmakuSourceType === 'local') {
+                      const files = danmakuFilesRef.current;
+                      if (files.length && signal) {
+                        await saveBatchDanmakuConfig(files, signal);
+                        if (signal.aborted) return;
+                        setDanmakuMsg(`已按集保存 ${files.length} 个文件，本集单独添加的来源优先`);
+                        setRefreshAuto(n => n + 1);
+                        return;
+                      }
                       const file = danmakuFileRef.current;
                       if (!file) throw new Error('请选择文件');
                       const text = await file.text();
@@ -4195,7 +3760,7 @@ function PlayPageClient() {
                           : `https://fc.lyz05.cn/?url=${encodeURIComponent(link)}`;
                       }
                       
-                      data = await fetchDanmakuFromUrl(url);
+                      data = await fetchDanmakuFromUrl(url, signal);
                     }
 
                     // 添加到源列表
@@ -4207,9 +3772,8 @@ function PlayPageClient() {
                       data: data,
                     };
                     
-                    const newSources = [...loadedDanmakuSources, newSource];
-                    setLoadedDanmakuSources(newSources);
-                    saveLoadedDanmakuSources(newSources);
+                    if (signal?.aborted) return;
+                    appendSource(newSource, signal);
                     
                     setDanmakuMsg(`已添加弹幕源：${sourceLabel} (${data.length}条)`);
                     showPlayerNotice(`已添加：${sourceLabel}`, 2000);
@@ -4217,12 +3781,13 @@ function PlayPageClient() {
                     // 清空输入
                     setDanmakuInput('');
                   } catch (e: any) {
+                    if (signal?.aborted) return;
                     console.error('添加弹幕源失败', e);
                     const msg = e?.message || '添加失败';
                     setDanmakuMsg(msg);
                     triggerGlobalError(msg);
                   } finally {
-                    setDanmakuLoading(false);
+                    if (!signal?.aborted) setDanmakuLoading(false);
                   }
                 };
 
@@ -4235,19 +3800,7 @@ function PlayPageClient() {
                     }
 
                     setDanmakuLoading(true);
-                    if (!danmakuEnabled) setDanmakuEnabled(true);
-
-                    // 如果之前已经加载过弹幕，刷新页面再应用
-                    if (danmakuApplied) {
-                      showPlayerNotice('正在刷新页面以清空旧弹幕...', 2000);
-                      setTimeout(() => {
-                        window.location.reload();
-                      }, 500);
-                      return;
-                    }
-
-                    // 应用所有弹幕源
-                    await applyAllDanmakuSources();
+                    await applyAllDanmakuSources(uploadRef.current?.signal);
                     
                     setDanmakuMsg('弹幕已应用');
                     setTimeout(() => setDanmakuPanelOpen(false), 500);
@@ -4382,6 +3935,10 @@ function PlayPageClient() {
                       }}
                       className='flex-1 text-sm text-gray-600 dark:text-gray-400'
                     />
+                    <button type="button" disabled={danmakuLoading} onClick={handleAddDanmakuSource}
+                      className="rounded-md bg-blue-500 px-3 py-1.5 text-sm text-white disabled:opacity-70">
+                      {danmakuFilesList.length ? '按集导入' : '添加文件'}
+                    </button>
                   </div>
                   {danmakuFilesList.length > 0 && (
                     <div className='ml-24 pl-2 border-l-2 border-blue-400 dark:border-blue-600'>
@@ -4451,14 +4008,10 @@ function PlayPageClient() {
                     </h3>
                     <button
                       onClick={() => {
+                        sourcesRef.current = [];
                         setLoadedDanmakuSources([]);
                         setDanmakuApplied(false);
                         saveLoadedDanmakuSources([]);
-                        const plugin = getDanmakuPlugin();
-                        if (plugin && typeof plugin.load === 'function') {
-                          plugin.load([]);
-                          clearAllDanmakuDOM();
-                        }
                         showPlayerNotice('已清空所有弹幕源', 1500);
                       }}
                       className='text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300'

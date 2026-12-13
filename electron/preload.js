@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setFullScreen: (flag) => ipcRenderer.invoke('set-fullscreen', flag),
   isFullScreen: () => ipcRenderer.invoke('is-fullscreen'),
   onFullScreenChange: (callback) => {
-    ipcRenderer.on('fullscreen-changed', (event, isFullScreen) => callback(isFullScreen));
+    const listener = (_event, isFullScreen) => callback(isFullScreen);
+    ipcRenderer.on('fullscreen-changed', listener);
+    return () => ipcRenderer.removeListener('fullscreen-changed', listener);
   },
 });

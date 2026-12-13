@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import type { Metadata, Viewport } from 'next';
-import { Inter } from 'next/font/google';
+
 
 import './globals.css';
 
@@ -11,7 +11,7 @@ import { ThemeProvider } from '../components/ThemeProvider';
 import SourceAvailabilityChecker from '../components/SourceAvailabilityChecker';
 import GlobalToast from '../components/GlobalToast';
 
-const inter = Inter({ subsets: ['latin'] });
+
 
 // 动态生成 metadata
 export async function generateMetadata(): Promise<Metadata> {
@@ -67,7 +67,7 @@ export default async function RootLayout({
         />
       </head>
       <body
-        className={`${inter.className} min-h-screen bg-white text-gray-900 dark:bg-black dark:text-gray-200`}
+        className={`font-sans min-h-screen bg-white text-gray-900 dark:bg-black dark:text-gray-200`}
       >
         <ThemeProvider
           attribute='class'

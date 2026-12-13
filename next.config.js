@@ -1,5 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  ...(process.env.DANMU_PORTABLE === '1' ? { output: 'standalone' } : {}),
   // 移除 output: 'export' 以支持 API 路由
   distDir: '.next',
   images: {

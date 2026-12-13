@@ -23,12 +23,13 @@
     "desktop-app"
   ],
   "author": "DanmuTV Team",
-  "license": "MIT",
+  "contributors": ["zjr-cyber"],
+  "license": "CC-BY-NC-SA-4.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/hsq1820/DanmuTV.git"
+    "url": "https://github.com/zjr-cyber/DanmuTV-Auto.git"
   },
-  "homepage": "https://github.com/hsq1820/DanmuTV#readme",
+  "homepage": "https://github.com/zjr-cyber/DanmuTV-Auto#readme",
   "dependencies": {
     "@upstash/redis": "^1.35.5",
     "artplayer": "^5.2.1",

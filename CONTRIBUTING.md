@@ -161,7 +161,7 @@ Get-ChildItem release\win-unpacked -Recurse | Measure-Object -Property Length -S
 
 ## 许可证
 
-MIT License
+本改版及新增贡献遵循 [CC BY-NC-SA 4.0](./LICENSE)。提交时请注明修改及第三方材料的作者、来源和许可。详见 [README](./README.md) 中的上游署名与许可说明。
 
 ## 联系方式
 

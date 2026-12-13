@@ -28,6 +28,7 @@ function extractEpId(input?: string | null): string | null {
 
 export async function GET(req: NextRequest) {
   try {
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(14000)]);
     const { searchParams } = new URL(req.url);
     const link = searchParams.get('link');
     const bv = searchParams.get('bv') || extractBV(link);
@@ -67,7 +68,7 @@ export async function GET(req: NextRequest) {
         };
         const epResp = await fetch(
           `https://api.bilibili.com/pgc/view/web/season?ep_id=${encodeURIComponent(epId)}`,
-          { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store' }
+          { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store', signal }
         );
         if (!epResp.ok) {
           return NextResponse.json(
@@ -108,7 +109,7 @@ export async function GET(req: NextRequest) {
             `https://api.bilibili.com/pgc/review/user?media_id=${encodeURIComponent(
               mediaIdParam
             )}`,
-            { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store' }
+            { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store', signal }
           );
           if (!reviewResp.ok) {
             return NextResponse.json(
@@ -141,7 +142,7 @@ export async function GET(req: NextRequest) {
             `https://api.bilibili.com/pgc/web/season/section?season_id=${encodeURIComponent(
               String(seasonId)
             )}`,
-            { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store' }
+            { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store', signal }
           );
           if (!sectionResp.ok) {
             return NextResponse.json(
@@ -192,7 +193,7 @@ export async function GET(req: NextRequest) {
         `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(
           bv
         )}`,
-        { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store' }
+        { headers: { 'user-agent': 'Mozilla/5.0' }, cache: 'no-store', signal }
       );
       if (!viewResp.ok) {
         return NextResponse.json(
@@ -228,7 +229,11 @@ export async function GET(req: NextRequest) {
     }
 
     // 使用新的 XML 弹幕接口（按 cid）
+    if (!/^\d{1,20}$/.test(cid)) {
+      return NextResponse.json({ error: '无效 cid' }, { status: 400 });
+    }
     const xmlResp = await fetch(`https://comment.bilibili.com/${cid}.xml`, {
+      signal,
       headers: {
         'user-agent': 'Mozilla/5.0',
         referer: 'https://www.bilibili.com/',
