@@ -3,10 +3,25 @@ import assert from 'node:assert/strict';
 import { collectPlaySources, probeUrl, createProbeQueue, preferMovieDuration, alternateEdition } from '../src/lib/play-sources.ts';
 import { getVideoResolutionFromM3u8 } from '../src/lib/utils.ts';
 import Hls from 'hls.js';
+import { mergeMedia } from '../src/lib/media-language.ts';
 
 const a = { source: 'a', id: '1', episodes: ['https://example.invalid/a.m3u8'] };
 const b = { source: 'b', id: '1', episodes: ['https://example.invalid/b.mp4'] };
 const flush = () => new Promise(done => setImmediate(done));
+test('详情先返回且缺失语言时，后到的搜索标注仍进入换源列表', async () => {
+  const all = Promise.withResolvers();
+  const snapshots = [];
+  const selected = collectPlaySources({
+    signal: new AbortController().signal, search: () => all.promise,
+    direct: Promise.resolve(a), optimize: false, mergeDetail: mergeMedia,
+    onSources: items => snapshots.push(items),
+  });
+  assert.deepEqual(await selected, [a]);
+  all.resolve([{ ...a, mediaLabels: [{ audio: '英语', subtitles: '中文' }] }, b]);
+  await flush();
+  assert.equal(snapshots.at(-1)[0].mediaLabels?.[0].subtitles, '中文');
+  assert.equal(snapshots.at(-1)[1].mediaLabels, undefined);
+});
 function trial({ optimize = false, exact = true } = {}) {
   const direct = Promise.withResolvers();
   const all = Promise.withResolvers();
@@ -134,6 +149,11 @@ const short = film('short');
 const full = film('full', 169 * 60);
 const copy = film('copy');
 const runtime = (...pairs) => new Map(pairs.map(([source, seconds]) => [probeUrl(source), seconds]));
+
+test('同片不同配音不会取消电影片长校验', () => {
+  const dubbed = { ...short, isMovieVersionList: true, episodes: [...short.episodes, 'https://example.invalid/zh.m3u8'] };
+  assert.deepEqual(preferMovieDuration([dubbed, full], runtime([short, 120], [full, 10261])), [full]);
+});
 
 test('剧情片按目录时长选版本，保留 150 秒容差，陈旧提示不导致无片可选', () => {
   const choices = [short, full];

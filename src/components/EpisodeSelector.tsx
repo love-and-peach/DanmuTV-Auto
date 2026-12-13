@@ -10,6 +10,7 @@ import React, {
 } from 'react';
 
 import { SearchResult } from '@/lib/types';
+import { episodeLabel, formatMedia } from '@/lib/media-language';
 import { createProbeQueue, probeUrl } from '@/lib/play-sources';
 import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
 
@@ -31,9 +32,10 @@ interface EpisodeSelectorProps {
   /** 用户点击选集后的回调 */
   onChange?: (episodeNumber: number) => void;
   /** 换源相关 */
-  onSourceChange?: (source: string, id: string, title: string) => void;
+  onSourceChange?: (source: string, id: string, versionIndex?: number) => void;
   currentSource?: string;
   currentId?: string;
+  playingUrl?: string;
   videoTitle?: string;
   videoYear?: string;
   availableSources?: SearchResult[];
@@ -54,6 +56,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   onSourceChange,
   currentSource,
   currentId,
+  playingUrl,
   videoTitle,
   availableSources = [],
   sourceSearchLoading = false,
@@ -208,8 +211,8 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   );
 
   const handleSourceClick = useCallback(
-    (source: SearchResult) => {
-      onSourceChange?.(source.source, source.id, source.title);
+    (source: SearchResult, versionIndex?: number) => {
+      onSourceChange?.(source.source, source.id, versionIndex);
     },
     [onSourceChange]
   );
@@ -423,7 +426,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                         </div>
 
                         {/* 信息区域 */}
-                        <div className='flex-1 min-w-0 flex flex-col justify-between h-20'>
+                        <div className='flex-1 min-w-0 flex flex-col justify-between min-h-20'>
                           {/* 标题和分辨率 - 顶部 */}
                           <div className='flex items-start justify-between gap-3 h-6'>
                             <div className='flex-1 min-w-0 relative group/title'>
@@ -482,13 +485,38 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                             <span className='text-xs px-2 py-1 border border-gray-500/60 rounded text-gray-700 dark:text-gray-300'>
                               {source.source_name}
                             </span>
-                            {source.episodes.length > 1 && (
+                            {source.episodes.length > 1 && !source.isMovieVersionList && (
                               <span className='text-xs text-gray-500 dark:text-gray-400 font-medium'>
                                 {source.episodes.length} 集
                               </span>
                             )}
                           </div>
 
+                          {source.isMovieVersionList ? (
+                            <div className="mt-2 flex flex-wrap gap-1">
+                              {source.episodes.map((url, version) => {
+                                const selected = isCurrentSource && url === playingUrl;
+                                return (
+                                  <button key={version} type="button" aria-pressed={selected}
+                                    title={episodeLabel(source, version) || `版本 ${version + 1}`}
+                                    className={`rounded-md border px-2 py-1 text-left text-xs leading-5 ${
+                                      selected ? 'border-green-500 bg-green-500/15 text-green-700 dark:text-green-300'
+                                      : 'border-gray-400/50 text-gray-700 dark:text-gray-200 hover:border-green-500'
+                                    }`}
+                                    onClick={event => {
+                                      event.stopPropagation();
+                                      if (!selected) handleSourceClick(source, version);
+                                    }}>
+                                    {formatMedia(source, version)}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <span className="mt-1.5 text-xs leading-5 text-teal-700 dark:text-teal-300">
+                              {formatMedia(source, value <= source.episodes.length ? value - 1 : 0)}
+                            </span>
+                          )}
                           {/* 网络信息 - 底部 */}
                           <div className='flex items-end h-6'>
                             {(() => {

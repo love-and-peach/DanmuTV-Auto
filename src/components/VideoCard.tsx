@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { doubanSubjectId } from '@/lib/catalog';
+import { mediaKind } from '@/lib/search-ranking';
 import { settlePoster, startPoster, watchPoster } from '@/lib/catalog-poster';
 import {
   deleteFavorite,
@@ -66,6 +67,7 @@ interface VideoCardProps {
   onDelete?: () => void;
   rate?: string;
   items?: SearchResult[];
+  mediaSummary?: string;
   type?: string;
 }
 
@@ -85,6 +87,7 @@ export default function VideoCard({
   onDelete,
   rate,
   items,
+  mediaSummary,
   type = '',
 }: VideoCardProps) {
   const router = useRouter();
@@ -135,15 +138,12 @@ export default function VideoCard({
   const actualSource = aggregateData?.first.source ?? source;
   const actualId = aggregateData?.first.id ?? id;
   const actualDoubanId = aggregateData?.mostFrequentDoubanId ?? doubanSubjectId(douban_id);
-  const actualEpisodes = aggregateData?.mostFrequentEpisodes ?? episodes;
+  const actualSearchType = aggregateData ? mediaKind(aggregateData.first) : type;
+  const actualEpisodes = from === 'search' && actualSearchType === 'movie'
+    ? 1 : aggregateData?.mostFrequentEpisodes ?? episodes;
   const actualYear = aggregateData?.first.year ?? year;
   const searchYear = from === 'search' ? String(actualYear ?? '').match(/\d{4}/)?.[0] || '年份未知' : '';
   const actualQuery = query || '';
-  const actualSearchType = isAggregate
-    ? aggregateData?.first.episodes?.length === 1
-      ? 'movie'
-      : 'tv'
-    : type;
 
   // 获取收藏状态
   useEffect(() => {
@@ -238,6 +238,7 @@ export default function VideoCard({
       if (actualQuery.trim()) params.set('stitle', actualQuery.trim());
     }
     params.set('title', actualTitle.trim());
+    if (actualDoubanId && from === 'search') params.set('subject', actualDoubanId);
     if (actualYear) params.set('year', actualYear);
     if (actualSearchType) params.set('stype', actualSearchType);
     router.push('/play?' + params.toString());
@@ -250,6 +251,7 @@ export default function VideoCard({
     actualYear,
     isAggregate,
     actualQuery,
+    actualDoubanId,
     actualSearchType,
   ]);
 
@@ -405,6 +407,12 @@ export default function VideoCard({
                 {source_name}
               </span>
             )}
+          </span>
+        )}
+        {mediaSummary && (
+          <span className="mt-1 block text-xs leading-5 text-teal-700 dark:text-teal-300"
+            title={`片源标注，实际以播放为准 · ${mediaSummary}`}>
+            {mediaSummary}
           </span>
         )}
       </div>

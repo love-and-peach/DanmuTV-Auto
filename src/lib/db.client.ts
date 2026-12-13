@@ -33,6 +33,7 @@ export interface PlayRecord {
   year: string;
   cover: string;
   index: number; // 第几集
+  movie_version?: string; // 电影配音或字幕版本的片源标注
   total_episodes: number; // 总集数
   play_time: number; // 播放进度（秒）
   total_time: number; // 总进度（秒）

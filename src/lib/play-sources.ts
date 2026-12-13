@@ -1,17 +1,21 @@
 import type { SearchResult } from './types';
 
 type Report = (items: SearchResult[]) => void;
+type MergeDetail = (detail: SearchResult, listed: SearchResult) => SearchResult;
 
-export function mergePlaySources(results: SearchResult[], direct: SearchResult | null) {
+export function mergePlaySources(results: SearchResult[], direct: SearchResult | null, mergeDetail?: MergeDetail) {
   const listed = results.filter(item => item.episodes?.length);
   if (!direct?.episodes?.length) return listed;
-  return [direct, ...listed.filter(item => item.source !== direct.source || item.id !== direct.id)];
+  const same = (item: SearchResult) => item.source === direct.source && item.id === direct.id;
+  const row = listed.find(same);
+  const merged = row && mergeDetail ? mergeDetail(direct, row) : direct;
+  return [merged, ...listed.filter(item => !same(item))];
 }
 
 // Publish the first usable snapshot and the final list independently. A missing
 // explicit source must be confirmed by both requests before offering alternatives.
 export function collectPlaySources({
-  signal, search, direct, exact, optimize, onSources,
+  signal, search, direct, exact, optimize, onSources, mergeDetail,
 }: {
   signal: AbortSignal;
   search: (report: Report) => Promise<SearchResult[]>;
@@ -19,6 +23,7 @@ export function collectPlaySources({
   exact?: (item: SearchResult) => boolean;
   optimize: boolean;
   onSources: Report;
+  mergeDetail?: MergeDetail;
 }) {
   return new Promise<SearchResult[]>(resolve => {
     let results: SearchResult[] = [];
@@ -33,7 +38,7 @@ export function collectPlaySources({
     signal.addEventListener('abort', cancel, { once: true });
     function publish(final = false) {
       if (signal.aborted || (started && !final)) return;
-      const items = mergePlaySources(results, detail);
+      const items = mergePlaySources(results, detail, mergeDetail);
       if (!final) {
         if (!items.length || (exact && !items.some(exact))) return;
         if (optimize && items.length < 3) {
@@ -74,7 +79,7 @@ export function probeUrl(item: SearchResult) {
 
 // Narrow the automatic choice only. The switcher keeps the full source list.
 export function preferMovieDuration(sources: SearchResult[], measured: ReadonlyMap<string, number>) {
-  if (sources.length < 2 || sources.some(item => item.episodes.length !== 1)) return sources;
+  if (sources.length < 2 || sources.some(item => item.episodes.length !== 1 && !item.isMovieVersionList)) return sources;
   const titles = new Set(sources.map(item => item.title.replace(/\s/g, '').toLowerCase()));
   const years = new Set(sources.map(item => item.year).filter(year => /^\d{4}$/.test(year)));
   if (titles.size !== 1 || years.size > 1) return sources;

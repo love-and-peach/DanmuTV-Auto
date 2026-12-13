@@ -72,6 +72,21 @@ function offline(req, res) {
       type_name: '科幻片', vod_pic: '/logo.png',
       vod_play_url: '正片$' + u.origin + (u.pathname === '/broken' ? '/missing.mp4' : '/silent.mp4'),
     };
+    const id = u.searchParams.get('ids');
+    if (term === '奇异博士' || id?.startsWith('film-')) {
+      const list = [
+        { ...movie, vod_id: 'film-0', vod_name: '爱的烙印', type_name: '泰国剧' },
+        { ...movie, vod_id: 'film-1', vod_name: '奇异博士', vod_year: '2016',
+          vod_lang: '英语', vod_douban_id: 3025375,
+          vod_play_url: 'HD中字$' + u.origin + '/silent.mp4?en#HD国语$' + u.origin + '/silent.mp4?zh' },
+        { ...movie, vod_id: 'film-2', vod_name: '奇异博士2：疯狂多元宇宙',
+          vod_year: '2022', vod_lang: '英语', vod_remarks: 'HD中字', vod_douban_id: 30304994 },
+        { ...movie, vod_id: 'film-3', vod_name: '奇异博士', vod_year: '2016', vod_lang: '英语' },
+        { ...movie, vod_id: 'film-4', vod_name: '奇异博士', vod_year: '2007', type_name: '动画片' },
+      ];
+      send({ list: id ? list.filter(item => item.vod_id === id) : list });
+      return true;
+    }
     if (u.pathname === '/edition') {
       movie.vod_duration = '120';
       movie.vod_play_url += '?edition';
@@ -223,6 +238,43 @@ async function journey(hasClip) {
           'choose matching version');
         log('runtime warning, opt-in switch and retained position');
       }
+    }
+    localStorage.setItem('danmutv_video_sources', JSON.stringify([sources[0]]));
+    localStorage.setItem('danmutv_blocked_sources', '[]');
+    localStorage.setItem('auto-danmaku', 'off');
+    find('a[href="/search"]').click();
+    await wait(() => find('#searchInput'), 'return to search');
+    await query('奇异博士二');
+    await wait(() => find('.grid img[alt^="奇异博士2"]'), 'Chinese sequel number');
+    check(document.querySelectorAll('.grid img').length === 1, 'other movies mixed into sequel');
+    await query('奇异博士');
+    await wait(() => find('.grid img[alt^="奇异博士2"]'), 'sequel missing');
+    const titles = [...document.querySelectorAll('.grid img')].map(el => el.alt);
+    check(titles.join('|') === '奇异博士|奇异博士2：疯狂多元宇宙|奇异博士', 'ranking/grouping ' + titles);
+    const cards = find('.grid').innerText;
+    check(!cards.includes('爱的烙印') && cards.includes('国语') && cards.includes('英语') &&
+      /中字|中文字幕|字幕.{0,3}中文/.test(cards), 'search language labels ' + cards);
+    log('sequel ranked, unrelated results hidden, alternate audio grouped and labelled');
+    find('.grid img[alt="奇异博士"]').click();
+    await wait(() => find('video') && location.pathname === '/play', 'open original');
+    if (hasClip) {
+      await wait(() => find('video').currentSrc.endsWith('?en') && find('video').currentTime > 0, 'English playback');
+      const audio = () => find('[aria-label="当前片源语言"]')?.textContent || '';
+      await wait(() => /英语/.test(audio()) && /中文/.test(audio()), 'English with Chinese subtitles');
+      const dub = () => [...document.querySelectorAll('button')].find(el => el.innerText.includes('国语'));
+      await wait(dub, 'choose Mandarin version');
+      const video = find('video');
+      video.currentTime = 6;
+      await wait(() => !video.seeking && video.currentTime >= 6, 'seek before dub switch');
+      dub().click();
+      await wait(() => video.currentSrc.endsWith('?zh') && video.currentTime >= 6 && audio().includes('国语'),
+        'dub switch label and position');
+      check(!document.body.innerText.includes('第 2 集'), 'dub appeared as episode 2');
+      video.pause();
+      const dubRecord = () => JSON.parse(localStorage.getItem('danmutv_play_records') || '{}')['source+film-1'];
+      await wait(() => dubRecord()?.movie_version === 'HD国语', 'saved dub');
+      check(dubRecord().index === 1 && dubRecord().total_episodes === 1, 'dub stored as episode 2');
+      log('switched to Mandarin in place and preserved position');
     }
     log('PASS');
   } catch (e) { log('FAIL ' + e.message); }

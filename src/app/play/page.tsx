@@ -49,6 +49,8 @@ import {
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { searchFromAllSources, getVideoDetail, toSearchResult } from '@/lib/client-search';
+import { matchesWork } from '@/lib/search-ranking';
+import { episodeLabel, formatMedia, mergeMedia, summarizeMedia, versionIndex } from '@/lib/media-language';
 import { createPlaySession, resumePosition, shouldUseSavedComments } from '@/lib/play-session';
 import { alternateEdition, collectPlaySources, preferMovieDuration, probeUrl } from '@/lib/play-sources';
 import { SearchResult } from '@/lib/types';
@@ -102,7 +104,14 @@ function PlayPageClient() {
   >('searching');
   const [loadingMessage, setLoadingMessage] = useState('正在搜索播放源...');
   const [error, setError] = useState<string | null>(null);
-  const [detail, setDetail] = useState<SearchResult | null>(null);
+  const [playing, setDetail] = useState<SearchResult | null>(null);
+  const [availableSources, setAvailableSources] = useState<SearchResult[]>([]);
+  // Late search results may fill in language labels but must never change a running URL.
+  const detail = useMemo(() => {
+    if (!playing) return null;
+    const row = availableSources.find(item => item.source === playing.source && item.id === playing.id);
+    return row && row !== playing ? mergeMedia(playing, row) : playing;
+  }, [playing, availableSources]);
 
   // 收藏状态
   const [favorited, setFavorited] = useState(false);
@@ -1194,7 +1203,6 @@ function PlayPageClient() {
   const totalEpisodes = detail?.episodes?.length || 0;
   const episodeList = detail?.episodes ?? [];
 
-  const [availableSources, setAvailableSources] = useState<SearchResult[]>([]);
   const [sourceSearchLoading, setSourceSearchLoading] = useState(false);
 
   // 优选和测速开关
@@ -1741,10 +1749,7 @@ function PlayPageClient() {
       setLoadingMessage(explicit ? '正在获取视频详情...' : '正在搜索播放源...');
       setSourceSearchLoading(true);
       const matches = (items: SearchResult[]) => items.filter(item =>
-        item.title.replaceAll(' ', '').toLowerCase() === (videoTitle || query).replaceAll(' ', '').toLowerCase() &&
-        (!videoYear || item.year.toLowerCase() === videoYear.toLowerCase()) &&
-        (!searchType || (searchType === 'tv' && item.episodes.length > 1) ||
-          (searchType === 'movie' && item.episodes.length === 1))
+        matchesWork(item, videoTitle || query, videoYear, searchType, searchParams.get('subject') || undefined)
       );
       const loadDetail = async () => {
         const item = await getVideoDetail(currentSource, currentId, { signal });
@@ -1755,6 +1760,7 @@ function PlayPageClient() {
       let latest: SearchResult[] = [];
       const sources = await collectPlaySources({
         signal, optimize,
+        mergeDetail: mergeMedia,
         exact: explicit && !optimize ? requested : undefined,
         direct: explicit ? loadDetail() : Promise.resolve(null),
         search: report => searchFromAllSources(query, {
@@ -1786,7 +1792,9 @@ function PlayPageClient() {
       ]);
       if (signal.aborted) return;
       const record = records[generateStorageKey(selected.source, selected.id)];
-      const { index, time } = resumePosition(selected.episodes.length, record);
+      const { index, time } = resumePosition(selected.episodes.length, record && {
+        index: versionIndex(selected, record.index, record.movie_version), play_time: record.play_time,
+      });
       if (skip) setSkipConfig(skip);
       selectSource(selected, index, time);
     };
@@ -1799,16 +1807,19 @@ function PlayPageClient() {
     return () => controller.abort();
   }, []);
 
-  const handleSourceChange = (source: string, id: string) => {
+  const handleSourceChange = (source: string, id: string, versionIndex?: number) => {
     const target = availableSources.find(item => item.source === source && item.id === id);
     if (!target?.episodes.length) {
       triggerGlobalError('该播放源没有可用的视频地址');
       return;
     }
-    const index = currentEpisodeIndex < target.episodes.length ? currentEpisodeIndex : 0;
+    const switchingVersion = target.isMovieVersionList || detail?.isMovieVersionList;
+    const index = switchingVersion ? versionIndex ?? 0
+      : currentEpisodeIndex < target.episodes.length ? currentEpisodeIndex : 0;
+    if (!target.episodes[index]) return;
     const currentTime = sessionRef.current?.canSave()
       ? artPlayerRef.current?.currentTime : resumeTimeRef.current;
-    const time = index === currentEpisodeIndex && Number.isFinite(currentTime) && currentTime > 0
+    const time = (switchingVersion || index === currentEpisodeIndex) && Number.isFinite(currentTime) && currentTime > 0
       ? currentTime : 0;
     // Never delete the old provider's record or skip settings during a switch.
     void saveCurrentPlayProgress();
@@ -1822,6 +1833,7 @@ function PlayPageClient() {
   }, []);
 
   const handleEpisodeChange = (index: number) => {
+    if (detailRef.current?.isMovieVersionList) return;
     if (!detailRef.current?.episodes[index] || index === currentEpisodeIndexRef.current) return;
     void saveCurrentPlayProgress();
     sessionRef.current?.stop();
@@ -1969,8 +1981,10 @@ function PlayPageClient() {
         source_name: detailRef.current?.source_name || '',
         year: detailRef.current?.year,
         cover: detailRef.current?.poster || '',
-        index: currentEpisodeIndexRef.current + 1, // 转换为1基索引
-        total_episodes: detailRef.current?.episodes.length || 1,
+        index: detailRef.current.isMovieVersionList ? 1 : currentEpisodeIndexRef.current + 1,
+        movie_version: detailRef.current.isMovieVersionList
+          ? episodeLabel(detailRef.current, currentEpisodeIndexRef.current) : undefined,
+        total_episodes: detailRef.current?.isMovieVersionList ? 1 : detailRef.current?.episodes.length || 1,
         play_time: Math.floor(currentTime),
         total_time: Math.floor(duration),
         save_time: Date.now(),
@@ -2068,7 +2082,7 @@ function PlayPageClient() {
           source_name: detailRef.current?.source_name || '',
           year: detailRef.current?.year,
           cover: detailRef.current?.poster || '',
-          total_episodes: detailRef.current?.episodes.length || 1,
+          total_episodes: detailRef.current?.isMovieVersionList ? 1 : detailRef.current?.episodes.length || 1,
           save_time: Date.now(),
           search_title: searchTitle,
         });
@@ -2139,7 +2153,7 @@ function PlayPageClient() {
         player.pause();
         player.video.hls?.destroy();
         player.video.hls = undefined;
-        player.title = `${videoTitle} - 第${currentEpisodeIndex + 1}集`;
+        player.title = detail.isMovieVersionList ? videoTitle : `${videoTitle} - 第${currentEpisodeIndex + 1}集`;
         player.poster = videoCover;
         player.url = videoUrl;
         player.template?.$player?.classList.remove('art-error');
@@ -2760,7 +2774,7 @@ function PlayPageClient() {
             artPlayerRef.current.duration + skipConfigRef.current.outro_time
         ) {
           if (
-            currentEpisodeIndexRef.current <
+            !detailRef.current?.isMovieVersionList && currentEpisodeIndexRef.current <
             (detailRef.current?.episodes?.length || 1) - 1
           ) {
             handleNextEpisode();
@@ -2783,7 +2797,7 @@ function PlayPageClient() {
       instance.on('video:ended', () => {
         if (instance !== artPlayerRef.current || !instance.video.ended) return;
         const index = currentEpisodeIndexRef.current;
-        if (detailRef.current?.episodes[index + 1]) {
+        if (!detailRef.current?.isMovieVersionList && detailRef.current?.episodes[index + 1]) {
           sessionRef.current?.next(
             () => instance === artPlayerRef.current && instance.video.ended && currentEpisodeIndexRef.current === index,
             handleNextEpisode
@@ -2907,7 +2921,7 @@ function PlayPageClient() {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           signal: AbortSignal.any([signal, AbortSignal.timeout(15500)]),
           body: JSON.stringify({ title: videoTitle, year: String(videoYear || '').match(/\d{4}/)?.[0] || '',
-            episode: episodeForMatch(detail?.type_name || '', totalEpisodes, currentEpisodeIndex), duration })
+            episode: detail?.isMovieVersionList ? 0 : episodeForMatch(detail?.type_name || '', totalEpisodes, currentEpisodeIndex), duration })
         });
         if (!response.ok) throw new Error('查询失败');
         const { result, durationMismatch, expectedDuration } = await response.json();
@@ -3110,7 +3124,7 @@ function PlayPageClient() {
                     <button key={`${item.source}:${item.id}`} type="button"
                       className="rounded-lg border border-green-600 px-3 py-2 text-sm hover:bg-green-600/10"
                       onClick={() => handleSourceChange(item.source, item.id)}>
-                      {item.source_name} · {item.title} {item.year} · 共 {item.episodes.length} 集
+                      {item.source_name} · {item.title} {item.year} · {summarizeMedia([item])}
                     </button>
                   ))}
                 </div>
@@ -3153,13 +3167,19 @@ function PlayPageClient() {
           <div className='py-1'>
             <h1 className='text-xl font-semibold text-gray-900 dark:text-gray-100'>
               {videoTitle || '影片标题'}
-              {totalEpisodes > 1 && (
+              {totalEpisodes > 1 && !detail?.isMovieVersionList && (
                 <span className='text-gray-500 dark:text-gray-400'>
                   {` > 第 ${currentEpisodeIndex + 1} 集`}
                 </span>
               )}
             </h1>
             <div className="mt-2 flex flex-wrap items-center gap-3 text-sm">
+              {detail && (
+                <span aria-label="当前片源语言" title="根据当前片源标注，实际以播放为准"
+                  className="text-teal-700 dark:text-teal-300">
+                  {formatMedia(detail, currentEpisodeIndex)}
+                </span>
+              )}
               <button type="button" aria-pressed={autoOn} className="rounded-full border px-3 py-1 text-green-700 dark:text-green-400"
                 title="开启后会向 360 影视查询片名，并获取 B 站或腾讯视频弹幕"
                 onClick={() => {
@@ -3304,12 +3324,14 @@ function PlayPageClient() {
                 }`}
               >
                 <EpisodeSelector
-                  totalEpisodes={totalEpisodes}
+                  key={detail?.isMovieVersionList ? 'versions' : totalEpisodes > 1 ? 'series' : 'single'}
+                  totalEpisodes={detail?.isMovieVersionList ? 1 : totalEpisodes}
                   value={currentEpisodeIndex + 1}
                   onChange={handleEpisodeChange}
                   onSourceChange={handleSourceChange}
                   currentSource={currentSource}
                   currentId={currentId}
+                  playingUrl={videoUrl}
                   videoTitle={searchTitle || videoTitle}
                   availableSources={availableSources}
                   sourceSearchLoading={sourceSearchLoading}

@@ -7,6 +7,7 @@ export interface PlayRecord {
   cover: string;
   year: string;
   index: number; // 第几集
+  movie_version?: string; // 电影配音或字幕版本的片源标注
   total_episodes: number; // 总集数
   play_time: number; // 播放进度（秒）
   total_time: number; // 总进度（秒）
@@ -81,6 +82,13 @@ export interface IStorage {
   getAllSkipConfigs(userName: string): Promise<{ [key: string]: SkipConfig }>;
 }
 
+// 片源提供的标注，与播放地址逐一对应，不代表已检测到实际音轨。
+export interface MediaLabel {
+  audio?: string;
+  subtitles?: string;
+  label?: string;
+}
+
 // 搜索结果数据结构
 export interface SearchResult {
   id: string;
@@ -95,6 +103,9 @@ export interface SearchResult {
   type_name?: string;
   douban_id?: number;
   durationSeconds?: number;
+  mediaLabels?: MediaLabel[];
+  alternateTitles?: string[];
+  isMovieVersionList?: boolean;
 }
 
 // 豆瓣数据结构

@@ -1,5 +1,5 @@
 import type { VideoSource } from './default-video-sources';
-import type { SearchResult } from './types';
+import type { MediaLabel, SearchResult } from './types';
 
 interface RequestOptions {
   signal?: AbortSignal;
@@ -75,22 +75,113 @@ export async function probeSource(source: VideoSource, options: RequestOptions =
 }
 
 // 每组可能是一套独立的分集地址。优先直接媒体地址，避免将多个版本拼成一部剧。
-export function parseEpisodes(playUrl: unknown): string[] {
+function parsePlaylist(playUrl: unknown) {
   if (typeof playUrl !== 'string') return [];
-  let fallback: string[] = [];
+  let fallback: { url: string; label: string }[] = [];
   for (const group of playUrl.split('$$$')) {
     const links = group.split('#').map(entry => {
       const value = entry.trim();
-      return /^https?:\/\//i.test(value) ? value : value.slice(value.indexOf('$') + 1).trim();
-    }).filter(url => /^https?:\/\/[^\s]+$/i.test(url));
-    if (links.some(url => /\.(m3u8|mp4)(?:[?#]|$)/i.test(url))) return links;
+      const split = /^https?:\/\//i.test(value) ? -1 : value.indexOf('$');
+      return {
+        label: split < 0 ? '' : value.slice(0, split).replace(/<[^>]+>/g, '').trim().slice(0, 60),
+        url: value.slice(split + 1).trim(),
+      };
+    }).filter(({ url }) => /^https?:\/\/[^\s]+$/i.test(url));
+    if (links.some(({ url }) => /\.(m3u8|mp4)(?:[?#]|$)/i.test(url))) return links;
     if (!fallback.length) fallback = links;
   }
   return fallback;
 }
 
+export function parseEpisodes(playUrl: unknown): string[] {
+  return parsePlaylist(playUrl).map(item => item.url);
+}
+
 function field(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function aliases(row: Record<string, unknown>, title: string) {
+  const names = [row.vod_sub, row.vod_en, row.vod_alias, row.vod_aka]
+    .map(field).filter(value => !/https?:\/\/|[<>]/i.test(value))
+    .flatMap(value => value.split(/[|/,，、；;]/))
+    .map(value => value.replace(/^(?:又名|别名)[：:]\s*/, '').trim())
+    .filter(name => name && name !== title && name.length <= 90 && !/[<>。\r\n]/.test(name));
+  return Array.from(new Set(names)).slice(0, 12);
+}
+
+// Remove explicit subtitle markers before interpreting audio. In particular,
+// “英语字幕” is not an English track and “中字” says nothing about the dub.
+const trackNames = /汉语普通话|普通话|国语|广东话|粤语|英语|英文|日语|韩语|法语|德语|泰语|西班牙语|俄语|意大利语|葡萄牙语|印地语|阿拉伯语|闽南语|中文|汉语/g;
+const captionNames = new RegExp(
+  '无字幕|无字|中英(?:双语字幕|双字幕|文字幕|字幕|双字)|中文字幕|简体中文?|繁体中文?|简中|繁中|中字|英字|' +
+  '(?:' + trackNames.source + ')字幕', 'g'
+);
+
+function languageTags(value: string): MediaLabel {
+  const tags: MediaLabel = {};
+  const rest = value.replace(captionNames,
+    token => {
+      if (token.startsWith('无')) tags.subtitles = '无';
+      else if (token.startsWith('中英')) tags.subtitles = '中英';
+      else if (/^[简繁中]/.test(token)) tags.subtitles = '中文';
+      else tags.subtitles = token.startsWith('英') ? '英语' : token.slice(0, -2);
+      return '';
+    }).replace(/国英双语/g, '国语/英语').replace(/国粤双语/g, '国语/粤语');
+  const languages = rest.match(trackNames);
+  if (languages) {
+    const normalized = languages.map(lang => {
+      if (/普通话/.test(lang)) return '国语';
+      if (lang === '英文') return '英语';
+      if (lang === '广东话') return '粤语';
+      return lang;
+    });
+    tags.audio = Array.from(new Set(normalized)).join('/');
+  } else if (/原声|原音/.test(rest)) tags.audio = '原声';
+  return tags;
+}
+
+function declaredAudio(value: unknown) {
+  const names = field(value).split(/[|/,，、；;]/).map(name => {
+    const token = name.trim();
+    if (/^english$/i.test(token)) return '英语';
+    if (/^mandarin$/i.test(token)) return '国语';
+    if (/^cantonese$/i.test(token)) return '粤语';
+    const audio = languageTags(token).audio;
+    if (audio) return audio;
+    if (/^[\u4e00-\u9fa5]{2,7}语$/.test(token) && !/未知|其他|多语|双语/.test(token)) return token;
+  }).filter(Boolean);
+  return Array.from(new Set(names)).join('/');
+}
+
+function mediaMetadata(row: Record<string, unknown>, entries: ReturnType<typeof parsePlaylist>) {
+  const title = field(row.vod_name);
+  const category = field(row.type_name) || field(row.vod_class);
+  const suffix = title.match(/[（(【\[]([^）)】\]]{1,20})[）)】\]]$|((?:国语|普通话|英语|粤语|原声|原音)版|(?:国语|粤语|普通话))$/);
+  const byTitle = languageTags(suffix?.[1] || suffix?.[2] || '');
+  const remarks = field(row.vod_remarks);
+  const byRemark = entries.length === 1 && !/[|/、,，]/.test(remarks) ? languageTags(remarks) : {};
+  const commonAudio = declaredAudio(row.vod_lang);
+  const labels = entries.map(({ label }) => languageTags(label));
+  const isMovieVersionList = entries.length > 1 && /电影|片$/.test(category) &&
+    !/电视剧|连续剧|剧集|综艺|动漫/.test(category) &&
+    !entries.some(({ label }) => /第.+[集期话]|\bEP\s*\d|^\d+$/.test(label.toUpperCase())) &&
+    labels.every(tags => tags.audio || tags.subtitles) &&
+    new Set(labels.map(tags => tags.audio + '|' + tags.subtitles)).size > 1;
+  const audioInOtherVersion = isMovieVersionList && labels.some(tags =>
+    tags.audio && commonAudio.split('/').includes(tags.audio));
+  const mediaLabels = entries.map(({ label }, index) => {
+    const tags = labels[index];
+    const audio = tags.audio || (!isMovieVersionList && byTitle.audio) ||
+      byRemark.audio || (!audioInOtherVersion && commonAudio);
+    const subtitles = tags.subtitles || (!isMovieVersionList && byTitle.subtitles) || byRemark.subtitles;
+    const result: MediaLabel = {};
+    if (label) result.label = label;
+    if (audio) result.audio = audio;
+    if (subtitles) result.subtitles = subtitles;
+    return result;
+  });
+  return { mediaLabels, isMovieVersionList, alternateTitles: aliases(row, title) };
 }
 
 function durationSeconds(value: unknown) {
@@ -110,7 +201,8 @@ export function toSearchResult(
   const row = item as Record<string, unknown>;
   const id = typeof row.vod_id === 'number' ? String(row.vod_id) : field(row.vod_id);
   const title = field(row.vod_name);
-  const episodes = parseEpisodes(row.vod_play_url);
+  const entries = parsePlaylist(row.vod_play_url);
+  const episodes = entries.map(item => item.url);
   if (!id || !title || !episodes.length) return null;
   const doubanId = typeof row.vod_douban_id === 'number' ? row.vod_douban_id : Number(field(row.vod_douban_id));
   const year = typeof row.vod_year === 'number' && row.vod_year ? String(row.vod_year) : field(row.vod_year);
@@ -125,6 +217,7 @@ export function toSearchResult(
     .trim();
   return {
     id, title, episodes,
+    ...mediaMetadata(row, entries),
     poster: field(row.vod_pic),
     source: source.key,
     source_name: source.name,

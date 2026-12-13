@@ -13,6 +13,8 @@ import {
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { searchFromAllSources } from '@/lib/client-search';
+import { groupSearchResults, mediaKind, providerQuery, rankSearchResults } from '@/lib/search-ranking';
+import { summarizeMedia } from '@/lib/media-language';
 import { SearchResult } from '@/lib/types';
 import { yellowWords } from '@/lib/yellow';
 
@@ -29,6 +31,7 @@ function SearchPageClient() {
   const searchParams = useSearchParams();
   // 输入框里的草稿不能影响已提交的结果、排序和点击影片时使用的搜索词。
   const submittedQuery = searchParams.get('q')?.trim() || '';
+  const lookup = providerQuery(submittedQuery);
   const [searchQuery, setSearchQuery] = useState(submittedQuery);
   const [attempt, setAttempt] = useState(0);
   const [batch, setBatch] = useState<{
@@ -42,13 +45,9 @@ function SearchPageClient() {
   const searchResults = useMemo(() => {
     if (!current) return [];
     const filter = !(window as any).RUNTIME_CONFIG?.DISABLE_YELLOW_FILTER;
-    return current.items.filter(item =>
+    return rankSearchResults(current.items.filter(item =>
       !filter || !yellowWords.some(word => item.type_name?.includes(word))
-    ).sort((a, b) => {
-      const exact = Number(b.title === submittedQuery) - Number(a.title === submittedQuery);
-      const year = (parseInt(b.year) || 0) - (parseInt(a.year) || 0);
-      return exact || year || a.title.localeCompare(b.title);
-    });
+    ), submittedQuery);
   }, [current, submittedQuery]);
   const isLoading = submittedQuery && !current?.finished && !searchResults.length;
 
@@ -67,21 +66,7 @@ function SearchPageClient() {
     return getDefaultAggregate() ? 'agg' : 'all';
   });
 
-  // 聚合后的结果（按标题和年份分组）
-  const aggregatedResults = useMemo(() => {
-    const map = new Map<string, SearchResult[]>();
-    searchResults.forEach((item) => {
-      // 使用 title + year + type 作为键，year 必然存在，但依然兜底 'unknown'
-      const key = `${item.title.replaceAll(' ', '')}-${
-        item.year || 'unknown'
-      }-${item.episodes.length === 1 ? 'movie' : 'tv'}`;
-      const arr = map.get(key) || [];
-      arr.push(item);
-      map.set(key, arr);
-    });
-    // 原结果已按精确匹配和年份排序，Map 保持首次出现的顺序。
-    return Array.from(map.entries());
-  }, [searchResults]);
+  const aggregatedResults = useMemo(() => groupSearchResults(searchResults), [searchResults]);
 
   useEffect(() => {
     // 无搜索参数时聚焦搜索框
@@ -154,7 +139,7 @@ function SearchPageClient() {
       if (signal.aborted) return;
       void addSearchHistory(submittedQuery);
       try {
-        const items = await searchFromAllSources(submittedQuery, {
+        const items = await searchFromAllSources(lookup, {
           signal,
           onResults: rows => publish(rows, false),
           onUnavailable: () => { unavailable = true; },
@@ -166,7 +151,7 @@ function SearchPageClient() {
       }
     });
     return () => controller.abort();
-  }, [submittedQuery, attempt]);
+  }, [submittedQuery, attempt, lookup]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -257,9 +242,10 @@ function SearchPageClient() {
                           <VideoCard
                             from='search'
                             items={group}
+                            mediaSummary={summarizeMedia(group)}
                             query={
-                              submittedQuery !== group[0].title
-                                ? submittedQuery
+                              lookup !== group[0].title
+                                ? lookup
                                 : ''
                             }
                           />
@@ -280,13 +266,14 @@ function SearchPageClient() {
                           source_name={item.source_name}
                           douban_id={item.douban_id?.toString()}
                           query={
-                            submittedQuery !== item.title
-                              ? submittedQuery
+                            lookup !== item.title
+                              ? lookup
                               : ''
                           }
                           year={item.year}
                           from='search'
-                          type={item.episodes.length > 1 ? 'tv' : 'movie'}
+                          type={mediaKind(item)}
+                          mediaSummary={summarizeMedia([item])}
                         />
                       </div>
                     ))}
