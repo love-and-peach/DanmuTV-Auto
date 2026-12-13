@@ -11,7 +11,7 @@ import {
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { getDoubanCategories } from '@/lib/douban.client';
-import { DoubanItem } from '@/lib/types';
+import type { Category } from '@/lib/catalog';
 
 import CapsuleSwitch from '@/components/CapsuleSwitch';
 import ContinueWatching from '@/components/ContinueWatching';
@@ -20,12 +20,65 @@ import ScrollableRow from '@/components/ScrollableRow';
 import { useSite } from '@/components/SiteProvider';
 import VideoCard from '@/components/VideoCard';
 
+const charts: Record<string, Category> = {
+  movie: { kind:'movie', category:'热门', type:'全部' },
+  tv: { kind:'tv', category:'tv', type:'tv' },
+  show: { kind:'tv', category:'show', type:'show' },
+};
+
+function HotRow({type, title}: {type: string; title: string}) {
+  const [result, setResult] = useState<Awaited<ReturnType<typeof getDoubanCategories>>>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setFailed(false);
+    getDoubanCategories(charts[type], data => {
+      if (active) setResult(data);
+    }).then(data => {
+      if (active) {
+        setResult(data);
+        setFailed(!!data.stale);
+      }
+    }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [type, attempt]);
+
+  return (
+    <section className="mb-8" aria-label={title}>
+      <div className="mb-4 flex items-center justify-between">
+        <h2 className="text-xl font-bold text-gray-800 dark:text-gray-200">{title}</h2>
+        <Link href={'/douban?type=' + type} className="flex items-center text-sm text-gray-500 dark:text-gray-400">
+          查看更多 <ChevronRight className="w-4 h-4 ml-1" />
+        </Link>
+      </div>
+      {failed && (
+        <p role="status" className="mb-3 text-sm text-gray-500 dark:text-gray-400">
+          {result ? '暂时无法更新，正在显示上次的榜单。' : '暂时无法获取' + title + '。'}
+          <button className="ml-3 text-green-700 dark:text-green-400" onClick={() => setAttempt(n=>n+1)}>重试</button>
+        </p>
+      )}
+      {(!failed || result) && (
+        <ScrollableRow>
+          {result ? result.list.slice(0,20).map(item => (
+            <div key={item.id} className="min-w-[96px] w-24 sm:min-w-[180px] sm:w-44">
+              <VideoCard from="douban" title={item.title} poster={item.poster} douban_id={item.id}
+                rate={item.rate} year={item.year} type={type === 'movie' ? 'movie' : ''} />
+            </div>
+          )) : Array.from({length:8}, (_,i) => (
+            <div key={i} className="min-w-[96px] w-24 sm:min-w-[180px] sm:w-44">
+              <div className="aspect-[2/3] rounded-lg animate-pulse bg-gray-200 dark:bg-gray-800" />
+              <div className="mt-2 h-4 animate-pulse bg-gray-200 dark:bg-gray-800" />
+            </div>
+          ))}
+        </ScrollableRow>
+      )}
+    </section>
+  );
+}
+
 function HomeClient() {
   const [activeTab, setActiveTab] = useState<'home' | 'favorites'>('home');
-  const [hotMovies, setHotMovies] = useState<DoubanItem[]>([]);
-  const [hotTvShows, setHotTvShows] = useState<DoubanItem[]>([]);
-  const [hotVarietyShows, setHotVarietyShows] = useState<DoubanItem[]>([]);
-  const [loading, setLoading] = useState(true);
   const { announcement } = useSite();
   const [showAnnouncement, setShowAnnouncement] = useState(false);
 
@@ -51,32 +104,6 @@ function HomeClient() {
     search_title?: string;
   };
   const [favoriteItems, setFavoriteItems] = useState<FavoriteItem[]>([]);
-
-  useEffect(() => {
-    const fetchDoubanData = async () => {
-      try {
-        setLoading(true);
-        const [moviesData, tvShowsData, varietyShowsData] = await Promise.all([
-          getDoubanCategories({
-            kind: 'movie',
-            category: '热门',
-            type: '全部',
-          }),
-          getDoubanCategories({ kind: 'tv', category: 'tv', type: 'tv' }),
-          getDoubanCategories({ kind: 'tv', category: 'show', type: 'show' }),
-        ]);
-        if (moviesData.code === 200) setHotMovies(moviesData.list);
-        if (tvShowsData.code === 200) setHotTvShows(tvShowsData.list);
-        if (varietyShowsData.code === 200)
-          setHotVarietyShows(varietyShowsData.list);
-      } catch (e) {
-        console.error('获取豆瓣数据失败:', e);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchDoubanData();
-  }, []);
 
   const updateFavoriteItems = async (allFavorites: Record<string, any>) => {
     const allPlayRecords = await getAllPlayRecords();
@@ -177,133 +204,9 @@ function HomeClient() {
           ) : (
             <>
               <ContinueWatching />
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门电影
-                  </h2>
-                  <Link
-                    href='/douban?type=movie'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多 <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? Array.from({ length: 8 }).map((_, i) => (
-                        <div
-                          key={i}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : hotMovies.map((movie, i) => (
-                        <div
-                          key={i}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            title={movie.title}
-                            poster={movie.poster}
-                            douban_id={movie.id}
-                            rate={movie.rate}
-                            year={movie.year}
-                            type='movie'
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门剧集
-                  </h2>
-                  <Link
-                    href='/douban?type=tv'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多 <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? Array.from({ length: 8 }).map((_, i) => (
-                        <div
-                          key={i}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : hotTvShows.map((show, i) => (
-                        <div
-                          key={i}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            title={show.title}
-                            poster={show.poster}
-                            douban_id={show.id}
-                            rate={show.rate}
-                            year={show.year}
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门综艺
-                  </h2>
-                  <Link
-                    href='/douban?type=show'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多 <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? Array.from({ length: 8 }).map((_, i) => (
-                        <div
-                          key={i}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : hotVarietyShows.map((show, i) => (
-                        <div
-                          key={i}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            title={show.title}
-                            poster={show.poster}
-                            douban_id={show.id}
-                            rate={show.rate}
-                            year={show.year}
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
+              <HotRow type="movie" title="热门电影" />
+              <HotRow type="tv" title="热门剧集" />
+              <HotRow type="show" title="热门综艺" />
             </>
           )}
         </div>

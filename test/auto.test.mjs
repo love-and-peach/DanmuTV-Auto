@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { match } from '../src/lib/auto-danmaku.ts';
+import { match, lookup } from '../src/lib/auto-danmaku.ts';
 import { followTencent } from '../src/lib/online-comments.ts';
 const query = {title:'星际穿越（原声版）', year:'2014', episode:0, duration:10145};
 const film = { titleTxt:'星际穿越', year:'2020', cat_id:'1', coverInfo:{duration:'2:49:00'},
@@ -8,6 +8,17 @@ const film = { titleTxt:'星际穿越', year:'2020', cat_id:'1', coverInfo:{dura
   qq:'https://v.qq.com/x/cover/xyz/f0029vensxx.html'} };
 test('重映片名和片长一致，提取两个平台编号', () => {
   assert.deepEqual(match([film],query),{bili:'285026',qq:'f0029vensxx',title:'星际穿越',year:'2020'});
+});
+test('同名不同片长会提示换源，不自动加载错误弹幕，缺失片长时不猜测', async t => {
+  let rows = [film];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ code:0, data:{ longData:{ rows } } }));
+  const search = duration => lookup({ ...query, duration }, new AbortController().signal);
+  assert.deepEqual(await search(8267), { result: null, durationMismatch: true, expectedDuration: 10140 });
+  assert.equal((await search(10261)).result.bili, '285026');
+  rows = [{ ...film, coverInfo: {} }];
+  assert.deepEqual(await search(8267), { result: null, durationMismatch: false });
+  rows = [{ ...film, titleTxt:'其他影片' }];
+  assert.deepEqual(await search(8267), { result: null, durationMismatch: false });
 });
 test('有原名条目时优先于同年普通话配音版', () => {
   const original={...film,year:'1997',titleTxt:'泰坦尼克号'};

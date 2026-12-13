@@ -1,10 +1,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { CheckCircle, Heart, Link, PlayCircleIcon } from 'lucide-react';
+import { CheckCircle, Heart, ImageOff, Link, PlayCircleIcon } from 'lucide-react';
 import Image from 'next/image';
 import { useRouter } from 'next/navigation';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { doubanSubjectId } from '@/lib/catalog';
+import { settlePoster, startPoster, watchPoster } from '@/lib/catalog-poster';
 import {
   deleteFavorite,
   deletePlayRecord,
@@ -17,6 +19,36 @@ import { SearchResult } from '@/lib/types';
 import { processImageUrl } from '@/lib/utils';
 
 import { ImagePlaceholder } from '@/components/ImagePlaceholder';
+
+function CardPoster({ src, title }: { src: string; title: string }) {
+  const [poster, setPoster] = useState(() => startPoster(src));
+  const image = useRef<HTMLImageElement>(null);
+  const finish = useCallback((loaded: boolean) => {
+    setPoster(current => settlePoster(current, poster.src, loaded));
+  }, [poster.src]);
+
+  useEffect(() => {
+    if (poster.status !== 'loading' || !image.current) return;
+    return watchPoster(image.current, () => finish(false));
+  }, [poster.status, finish]);
+
+  if (poster.status === 'failed') {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-2 bg-gray-100 text-sm text-gray-500 dark:bg-gray-800 dark:text-gray-400">
+        <ImageOff size={28} aria-hidden="true" />
+        暂无海报
+      </div>
+    );
+  }
+  return (
+    <>
+      {poster.status === 'loading' && <ImagePlaceholder aspectRatio="aspect-[2/3]" />}
+      <Image key={poster.src} ref={image} src={poster.src} alt={title}
+        fill className="object-cover" referrerPolicy="no-referrer"
+        onLoad={() => finish(true)} onError={() => finish(false)} />
+    </>
+  );
+}
 
 interface VideoCardProps {
   id?: string;
@@ -57,20 +89,20 @@ export default function VideoCard({
 }: VideoCardProps) {
   const router = useRouter();
   const [favorited, setFavorited] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
 
   const isAggregate = from === 'search' && !!items?.length;
 
   const aggregateData = useMemo(() => {
     if (!isAggregate || !items) return null;
-    const countMap = new Map<string | number, number>();
+    const countMap = new Map<string, number>();
     const episodeCountMap = new Map<number, number>();
+    const sources = new Set<string>();
     items.forEach((item) => {
-      if (item.douban_id && item.douban_id !== 0) {
-        countMap.set(item.douban_id, (countMap.get(item.douban_id) || 0) + 1);
-      }
+      const subject = doubanSubjectId(item.douban_id);
+      if (subject) countMap.set(subject, (countMap.get(subject) || 0) + 1);
       const len = item.episodes?.length || 0;
       if (len > 0) {
+        sources.add(item.source);
         episodeCountMap.set(len, (episodeCountMap.get(len) || 0) + 1);
       }
     });
@@ -91,6 +123,7 @@ export default function VideoCard({
 
     return {
       first: items[0],
+      sourceCount: sources.size,
       mostFrequentDoubanId: getMostFrequent(countMap),
       mostFrequentEpisodes: getMostFrequent(episodeCountMap) || 0,
     };
@@ -98,13 +131,13 @@ export default function VideoCard({
 
   const actualTitle = aggregateData?.first.title ?? title;
   const actualPoster = aggregateData?.first.poster ?? poster;
+  const primaryPoster = processImageUrl(actualPoster);
   const actualSource = aggregateData?.first.source ?? source;
   const actualId = aggregateData?.first.id ?? id;
-  const actualDoubanId = String(
-    aggregateData?.mostFrequentDoubanId ?? douban_id
-  );
+  const actualDoubanId = aggregateData?.mostFrequentDoubanId ?? doubanSubjectId(douban_id);
   const actualEpisodes = aggregateData?.mostFrequentEpisodes ?? episodes;
   const actualYear = aggregateData?.first.year ?? year;
+  const searchYear = from === 'search' ? String(actualYear ?? '').match(/\d{4}/)?.[0] || '年份未知' : '';
   const actualQuery = query || '';
   const actualSearchType = isAggregate
     ? aggregateData?.first.episodes?.length === 1
@@ -196,23 +229,18 @@ export default function VideoCard({
   );
 
   const handleClick = useCallback(() => {
-    if (from === 'douban') {
-      router.push(
-        `/play?title=${encodeURIComponent(actualTitle.trim())}${
-          actualYear ? `&year=${actualYear}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}`
-      );
-    } else if (actualSource && actualId) {
-      router.push(
-        `/play?source=${actualSource}&id=${actualId}&title=${encodeURIComponent(
-          actualTitle
-        )}${actualYear ? `&year=${actualYear}` : ''}${
-          isAggregate ? '&prefer=true' : ''
-        }${
-          actualQuery ? `&stitle=${encodeURIComponent(actualQuery.trim())}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}`
-      );
+    const params = new URLSearchParams();
+    if (from !== 'douban') {
+      if (!actualSource || !actualId) return;
+      params.set('source', actualSource);
+      params.set('id', actualId);
+      if (isAggregate) params.set('prefer', 'true');
+      if (actualQuery.trim()) params.set('stitle', actualQuery.trim());
     }
+    params.set('title', actualTitle.trim());
+    if (actualYear) params.set('year', actualYear);
+    if (actualSearchType) params.set('stype', actualSearchType);
+    router.push('/play?' + params.toString());
   }, [
     from,
     actualSource,
@@ -274,17 +302,7 @@ export default function VideoCard({
     >
       {/* 海报容器 */}
       <div className='relative aspect-[2/3] overflow-hidden rounded-lg'>
-        {/* 骨架屏 */}
-        {!isLoading && <ImagePlaceholder aspectRatio='aspect-[2/3]' />}
-        {/* 图片 */}
-        <Image
-          src={processImageUrl(actualPoster)}
-          alt={actualTitle}
-          fill
-          className='object-cover'
-          referrerPolicy='no-referrer'
-          onLoadingComplete={() => setIsLoading(true)}
-        />
+        <CardPoster key={primaryPoster} src={primaryPoster} title={actualTitle} />
 
         {/* 悬浮遮罩 */}
         <div className='absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent opacity-0 transition-opacity duration-300 ease-in-out group-hover:opacity-100' />
@@ -377,11 +395,16 @@ export default function VideoCard({
             <div className='absolute top-full left-1/2 transform -translate-x-1/2 w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-gray-800'></div>
           </div>
         </div>
-        {config.showSourceName && source_name && (
-          <span className='block text-xs text-gray-500 dark:text-gray-400 mt-1'>
-            <span className='inline-block border rounded px-2 py-0.5 border-gray-500/60 dark:border-gray-400/60 transition-all duration-300 ease-in-out group-hover:border-green-500/60 group-hover:text-green-600 dark:group-hover:text-green-400'>
-              {source_name}
-            </span>
+        {config.showSourceName && (searchYear || source_name) && (
+          <span className='flex items-center justify-center gap-2 text-xs text-gray-500 dark:text-gray-400 mt-1'>
+            {searchYear && <span className='shrink-0'>{searchYear}</span>}
+            {aggregateData ? (
+              <span>· {aggregateData.sourceCount} 个片源</span>
+            ) : source_name && (
+              <span className='truncate border rounded px-2 py-0.5 border-gray-500/60 dark:border-gray-400/60 transition-all duration-300 ease-in-out group-hover:border-green-500/60 group-hover:text-green-600 dark:group-hover:text-green-400'>
+                {source_name}
+              </span>
+            )}
           </span>
         )}
       </div>

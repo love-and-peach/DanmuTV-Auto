@@ -23,13 +23,13 @@
     "desktop-app"
   ],
   "author": "DanmuTV Team",
-  "contributors": ["zjr-cyber"],
+  "contributors": ["love-and-peach"],
   "license": "CC-BY-NC-SA-4.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/zjr-cyber/DanmuTV-Auto.git"
+    "url": "https://github.com/love-and-peach/DanmuTV-Auto.git"
   },
-  "homepage": "https://github.com/zjr-cyber/DanmuTV-Auto#readme",
+  "homepage": "https://github.com/love-and-peach/DanmuTV-Auto#readme",
   "dependencies": {
     "@upstash/redis": "^1.35.5",
     "artplayer": "^5.2.1",

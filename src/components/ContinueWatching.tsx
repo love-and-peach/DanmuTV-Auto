@@ -79,10 +79,11 @@ export default function ContinueWatching({ className }: ContinueWatchingProps) {
     return (record.play_time / record.total_time) * 100;
   };
 
-  // 从 key 中解析 source 和 id
+  // 只有第一个 + 分隔片源和编号，编号本身可能含有 +。
   const parseKey = (key: string) => {
-    const [source, id] = key.split('+');
-    return { source, id };
+    const separator = key.indexOf('+');
+    if (separator < 0) return { source: key, id: '' };
+    return { source: key.slice(0, separator), id: key.slice(separator + 1) };
   };
 
   return (

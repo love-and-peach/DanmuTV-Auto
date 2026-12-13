@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { probeSource } from '@/lib/client-search';
 import { showToast } from './GlobalToast';
 
 // 全局标记，防止多个组件实例同时执行测速
@@ -19,71 +20,6 @@ interface SourceSpeedResult {
   name: string;
   responseTime: number; // 响应时间(毫秒), -1 表示失败
   isAvailable: boolean;
-}
-
-/**
- * 测试单个视频源的响应速度
- */
-async function testSourceSpeed(source: VideoSource): Promise<SourceSpeedResult> {
-  try {
-    const testUrl = `${source.api}?ac=videolist&pg=1&t=1`;
-    
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000); // 8秒超时
-    
-    const startTime = performance.now();
-    
-    const response = await fetch(testUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        Accept: 'application/json, text/plain, */*',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      },
-      signal: controller.signal,
-      mode: 'cors', // 明确指定 CORS 模式
-      credentials: 'omit', // 不发送凭证
-    });
-    
-    const endTime = performance.now();
-    clearTimeout(timeoutId);
-    
-    const responseTime = Math.round(endTime - startTime);
-    
-    // 检查响应是否成功
-    if (!response.ok) {
-      console.warn(`[${source.name}] HTTP ${response.status}: ${response.statusText}`);
-      return {
-        key: source.key,
-        name: source.name,
-        responseTime: -1,
-        isAvailable: false,
-      };
-    }
-    
-    return {
-      key: source.key,
-      name: source.name,
-      responseTime: responseTime,
-      isAvailable: true,
-    };
-  } catch (error) {
-    // 详细的错误日志
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    if (errorMsg.includes('aborted')) {
-      console.warn(`[${source.name}] 超时 (>8s)`);
-    } else if (errorMsg.includes('Failed to fetch')) {
-      console.warn(`[${source.name}] 网络错误或CORS限制`);
-    } else {
-      console.warn(`[${source.name}] 错误: ${errorMsg}`);
-    }
-    
-    return {
-      key: source.key,
-      name: source.name,
-      responseTime: -1,
-      isAvailable: false,
-    };
-  }
 }
 
 /**
@@ -112,21 +48,27 @@ export async function speedTestAllSources(): Promise<void> {
   }
 
   // 只测试未被用户手动禁用的视频源
-  const testSources = sources.filter(s => !s.disabled);
+  if (!Array.isArray(sources)) return;
+  const testSources = sources.filter(s => s?.key && typeof s.api === 'string' && !s.disabled);
   
   if (testSources.length === 0) {
     console.warn('没有可测试的视频源');
     return;
   }
 
-  console.log(`� 开始对 ${testSources.length} 个视频源进行测速...`);
+  console.log(`开始对 ${testSources.length} 个视频源进行测速...`);
   const startTime = Date.now();
 
-  // 并发测试所有视频源
-  const speedTestPromises = testSources.map(source => testSourceSpeed(source));
-
   try {
-    const results = await Promise.all(speedTestPromises);
+    // Leave network capacity for the charts, posters and playback.
+    const results: SourceSpeedResult[] = [];
+    let next = 0;
+    await Promise.all(Array.from({length: Math.min(6, testSources.length)}, async () => {
+      while (next < testSources.length) {
+        const index = next++;
+        results[index] = await probeSource(testSources[index]);
+      }
+    }));
     
     // 过滤出可用的视频源
     const availableSources = results.filter(r => r.isAvailable);
@@ -254,7 +196,8 @@ export default function SourceAvailabilityChecker() {
       }
     };
     
-    performSpeedTest();
+    const timer = window.setTimeout(performSpeedTest, 3500);
+    return () => window.clearTimeout(timer);
   }, []); // 空依赖数组，只在挂载时执行一次
 
   // 这个组件不渲染任何内容

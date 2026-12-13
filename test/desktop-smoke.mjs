@@ -1,0 +1,261 @@
+// Windows only. Run after a standalone build. Never modify or start the original app.
+import { spawn } from 'node:child_process';
+import { cpSync, existsSync, readFileSync, writeFileSync, mkdtempSync, readdirSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import assert from 'node:assert/strict';
+
+const [, , runtime, output, clip] = process.argv;
+assert(runtime && output, 'Usage: node test/desktop-smoke.mjs <Electron.exe> <scratch-directory> [silent-test.mp4]');
+const root = mkdtempSync(join(resolve(output), 'danmutv-check-'));
+const dest = join(root, 'resources', 'app');
+const exe = join(root, basename(runtime));
+const copy = (a, b) => cpSync(a, b, { recursive: true, dereference: true });
+for (const f of readdirSync(dirname(runtime))) {
+  if (f === basename(runtime) || f === 'locales' || /\.(pak|dll|dat|bin)$/.test(f) || f === 'vk_swiftshader_icd.json') {
+    copy(join(dirname(runtime), f), join(root, f));
+  }
+}
+copy('.next/standalone', dest);
+for (const f of ['.next/static', 'public', 'electron']) copy(f, join(dest, f));
+if (clip) copy(clip, join(dest, 'public', 'silent.mp4'));
+
+// These functions run only inside the disposable build.
+function offline(req, res) {
+  const u = new URL(req.url, 'http://' + req.headers.host);
+  const send = data => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(data));
+  };
+  if (u.pathname === '/retry-page') {
+    global.canContinue = true;
+    send({});
+    return true;
+  }
+  if (u.pathname === '/api/douban/categories') {
+    const category = u.searchParams.get('category');
+    const start = Number(u.searchParams.get('start'));
+    if (start === 25 && !global.canContinue) {
+      res.writeHead(502).end();
+    } else if (category === 'show' && !global.failedOnce) {
+      global.failedOnce = true;
+      res.writeHead(503).end();
+    } else {
+      const list = Array.from({ length: 25 }, (_, i) => ({
+        id: String(i + start), title: category + (i + start), year: '2026',
+        poster: i === 2 ? '' : i === 3 ? '/missing.png' : '/logo.png', rate: '9',
+      }));
+      setTimeout(() => send({ code: 200, total: 50, list }), category === '热门' && !start ? 1600 : 40);
+    }
+    return true;
+  }
+  if (u.pathname === '/api/danmaku/auto') {
+    send({result: null, durationMismatch: true, expectedDuration: 7200});
+    return true;
+  }
+  if (u.pathname.startsWith('/api/')) {
+    res.writeHead(404).end();
+    return true;
+  }
+  if (['/source', '/delayed', '/same', '/broken', '/edition'].includes(u.pathname)) {
+    const term = u.searchParams.get('wd');
+    if (u.pathname === '/delayed') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"list":');
+      return true;
+    }
+    global.counts ??= {};
+    const key = term || 'detail';
+    global.counts[key] = (global.counts[key] || 0) + 1;
+    const movie = {
+      vod_id: '123+hd&v=1', vod_name: term || '新影片', vod_year: '2026',
+      type_name: '科幻片', vod_pic: '/logo.png',
+      vod_play_url: '正片$' + u.origin + (u.pathname === '/broken' ? '/missing.mp4' : '/silent.mp4'),
+    };
+    if (u.pathname === '/edition') {
+      movie.vod_duration = '120';
+      movie.vod_play_url += '?edition';
+    }
+    setTimeout(() => send({ list: [movie] }), term === '旧影片' ? 1200 : 35);
+    return true;
+  }
+  if (u.pathname === '/counts') {
+    send(global.counts || {});
+    return true;
+  }
+  return false;
+}
+function prepare() {
+  const report = text => fs.appendFileSync(path.join(userDataPath, 'smoke.txt'), text + '\n');
+  mainWindow.webContents.setAudioMuted(true);
+  if (mainWindow.isVisible() || !mainWindow.webContents.isAudioMuted()) return app.exit(4);
+  session.webRequest.onBeforeRequest((req, reply) => reply({
+    cancel: !req.url.startsWith(url + '/') && !/^(blob|data):/.test(req.url),
+  }));
+  app.on('second-instance', () => report('second-instance'));
+  mainWindow.webContents.on('console-message', (_, level, text) => {
+    if (text.startsWith('CHECK ')) report(text);
+    if (text.startsWith('CHECK PASS')) app.exit(0);
+    if (text.startsWith('CHECK FAIL')) app.exit(2);
+  });
+  setTimeout(() => { report('timeout'); app.exit(3); }, 32000);
+  report('hidden and muted');
+  mainWindow.loadURL(url);
+}
+
+async function journey(hasClip) {
+  const log = message => console.log('CHECK ' + message);
+  const pause = ms => new Promise(done => setTimeout(done, ms));
+  const wait = async (fn, what, limit = 4500) => {
+    const begin = Date.now();
+    while (!fn()) {
+      if (Date.now() - begin > limit) throw Error(what + ' ' + document.body?.innerText.slice(-100));
+      await pause(50);
+    }
+  };
+  const check = (ok, what) => { if (!ok) throw Error(what); };
+  const find = selector => document.querySelector(selector);
+  const row = title => find('section[aria-label="' + title + '"]');
+  const button = name => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === name);
+  const counts = () => fetch('/counts').then(r => r.json());
+  const query = async title => {
+    const input = find('#searchInput');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, title);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await pause(50);
+    input.form.requestSubmit();
+    await wait(() => new URL(location.href).searchParams.get('q') === title, 'submit');
+  };
+  try {
+    const sources = ['source', 'delayed'].map(key => ({ key, name: key, api: location.origin + '/' + key }));
+    localStorage.setItem('danmutv_video_sources', JSON.stringify(sources));
+    localStorage.setItem('source_speed_test_timestamp', String(Date.now()));
+    localStorage.setItem('doubanDataSource', 'direct');
+    localStorage.setItem('auto-danmaku', 'off');
+    const key = 'direct:movie:' + new URLSearchParams({ start: 0, limit: 25, category: '热门', type: '全部' });
+    const data = { code: 200, list: [{ title: '缓存影片', id: '123', poster: '/logo.png', year: '2026' }] };
+    localStorage.setItem('danmutv:public-charts:v1', JSON.stringify([[key, { data, at: Date.now() - 3600000 }]]));
+    await wait(() => row('热门剧集')?.querySelector('img') && row('热门综艺')?.querySelector('button'), 'independent charts');
+    button('我知道了')?.click();
+    await wait(() => row('热门电影').innerText.includes('缓存影片'), 'stale chart preview', 800);
+    row('热门综艺').querySelector('button').click();
+    await wait(() => row('热门综艺').querySelector('img') && row('热门电影').innerText.includes('热门0'), 'chart refresh');
+    await wait(() => row('热门电影').innerText.split('暂无海报').length >= 3, 'missing and broken posters');
+    log('stale preview, background refresh and retry');
+    row('热门电影').querySelector('a').click();
+    await wait(() => find('.grid img[alt="热门24"]'), 'catalog navigation');
+    find('.grid img[alt="热门24"]').scrollIntoView();
+    await wait(() => button('重试'), 'page two unavailable');
+    check(find('.grid img[alt="热门0"]'), 'lost first page');
+    await fetch('/retry-page');
+    button('重试').click();
+    await wait(() => find('.grid img[alt="热门49"]'), 'retry page two');
+    check(find('.grid img[alt="热门25"]') && find('.grid img[alt="热门0"]'), 'skipped a page');
+    log('scroll, failed page, retry without losing or skipping cards');
+    find('a[href="/search"]').click();
+    await wait(() => find('#searchInput'), 'search navigation');
+    await query('旧影片');
+    await pause(140);
+    await query('新影片');
+    await wait(() => find('.grid img[alt^="新影片"]'), 'fast result with stalled response body', 1800);
+    await pause(1450);
+    check(!find('.grid img[alt^="旧影片"]'), 'old results overwrote latest');
+    check(find('.grid').innerText.includes('2026'), 'release year missing from search results');
+    const requests = await counts();
+    check(requests.旧影片 === 1 && requests.新影片 === 1, JSON.stringify(requests));
+    log('one request per search, newest result preserved');
+    find('section input[type="checkbox"]').click();
+    await wait(() => find('.grid .lucide-heart'), 'non-aggregate view');
+    find('.grid .lucide-heart').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const keyFor = source => source + '+123+hd&v=1';
+    const favorite = () => JSON.parse(localStorage.getItem('danmutv_favorites') || '{}')[keyFor('source')];
+    await wait(favorite, 'save favorite');
+    check(favorite().title === '新影片', 'favorite contains category');
+    for (const key of ['same', 'broken', 'edition']) sources.push({ key, name: key, api: location.origin + '/' + key });
+    localStorage.setItem('danmutv_video_sources', JSON.stringify(sources));
+    localStorage.setItem('danmutv_skip_configs', JSON.stringify({
+      [keyFor('source')]: { enable: false, intro_time: 4, outro_time: 12 },
+    }));
+    localStorage.setItem('enableOptimization', 'false');
+    localStorage.setItem('danmutv_blocked_sources', JSON.stringify(['source', 'delayed']));
+    find('a[href="/"]').click();
+    await wait(() => button('收藏夹'), 'home');
+    button('收藏夹').click();
+    await wait(() => find('img[alt="新影片"]'), 'read favorite');
+    find('img[alt="新影片"]').click();
+    await wait(() => find('video') && location.pathname === '/play', 'favorite to player', 8000);
+    check(new URL(location.href).searchParams.get('id') === '123+hd&v=1', 'truncated favorite id');
+    check((await counts()).detail === 1, 'direct detail request');
+    log('favorite and direct detail despite temporary speed ranking');
+    if (hasClip) {
+      await wait(() => find('video').currentTime > 0, 'start playback');
+      const video = find('video');
+      video.currentTime = 8;
+      await wait(() => !video.seeking && video.currentTime > 8, 'seek');
+      log('playback and seek');
+      const select = async name => {
+        const target = () => [...document.querySelectorAll('span')].find(el => el.innerText === name);
+        await wait(target, 'source ' + name);
+        target().click();
+        await wait(() => new URL(location.href).searchParams.get('source') === name, 'switch to ' + name);
+      };
+      const saved = () => JSON.parse(localStorage.getItem('danmutv_play_records') || '{}');
+      await select('same');
+      await wait(() => video.currentTime > 8 && !video.paused && video.readyState >= 3 &&
+        !document.body.innerText.includes('切换播放源...'), 'same URL playable');
+      await wait(() => saved()[keyFor('source')]?.play_time >= 8, 'original progress');
+      await select('broken');
+      await wait(() => button('重新加载视频'), '404 recovery action');
+      check(saved()[keyFor('source')]?.play_time >= 8, 'lost progress');
+      check(!saved()[keyFor('broken')], 'failed source wrote history');
+      check(JSON.parse(localStorage.getItem('danmutv_skip_configs'))[keyFor('source')]?.intro_time === 4, 'lost skip settings');
+      await select('source');
+      await wait(() => video.readyState >= 3 && video.currentTime > 8 && !video.paused && !button('重新加载视频'), 'recover from 404');
+      log('same URL, 404, preserved history and skip settings, restored playback');
+      if (Math.abs(video.duration - 7200) > 150) {
+        button('自动弹幕 关').click();
+        const alternative = () => [...document.querySelectorAll('button')]
+          .find(el => el.innerText.startsWith('换到edition'));
+        await wait(alternative, 'runtime mismatch recommendation');
+        check(new URL(location.href).searchParams.get('source') === 'source', 'unexpected auto-switch');
+        alternative().click();
+        await wait(() => video.currentSrc.endsWith('?edition') && video.currentTime > 8,
+          'choose matching version');
+        log('runtime warning, opt-in switch and retained position');
+      }
+    }
+    log('PASS');
+  } catch (e) { log('FAIL ' + e.message); }
+}
+
+const main = join(dest, 'electron', 'main.js');
+let code = readFileSync(main, 'utf8');
+function inject(marker, replacement) {
+  assert(code.includes(marker), 'Missing marker ' + marker);
+  code = code.replace(marker, () => replacement);
+}
+inject('app.setName(', "app.disableHardwareAcceleration(); app.commandLine.appendSwitch('mute-audio'); app.setName(");
+inject('width: 1280,', 'show: false, focusable: false, skipTaskbar: true, width: 1280,');
+inject('nodeIntegration: false,', 'backgroundThrottling: false, nodeIntegration: false,');
+inject('const FIXED_PORT = 39527;', 'const FIXED_PORT = 0;');
+inject('mainWindow.focus();', '/* Keep test in the background. */');
+inject('return handle(req, res);', 'if ((' + offline + ')(req, res)) return; return handle(req, res);');
+inject('mainWindow.loadURL(url);', '(' + prepare + ')();');
+writeFileSync(main, code);
+writeFileSync(join(dest, 'electron', 'preload.js'), '\n(' + journey + ')(' + !!clip + ');', { flag: 'a' });
+const log = join(root, 'UserData', 'smoke.txt');
+const read = () => existsSync(log) ? readFileSync(log, 'utf8') : '';
+const run = () => new Promise((done, fail) => {
+  const child = spawn(exe, [], { windowsHide: true, stdio: 'ignore', env: { ...process.env, PORTABLE_EXECUTABLE_DIR: root } });
+  child.on('error', fail).on('exit', done);
+});
+console.log(root);
+const first = run();
+for (let i = 0; i < 120 && !read(); i++) await sleep(100);
+assert(read(), 'No test window');
+const [status, second] = await Promise.all([first, run()]);
+console.log(read());
+assert.equal(status, 0);
+assert.equal(second, 0);
+assert.match(read(), /second-instance/);
+assert.match(read(), /CHECK PASS/);

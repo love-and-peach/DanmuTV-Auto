@@ -10,6 +10,7 @@ import React, {
 } from 'react';
 
 import { SearchResult } from '@/lib/types';
+import { createProbeQueue, probeUrl } from '@/lib/play-sources';
 import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
 
 // 定义视频信息类型
@@ -66,22 +67,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   const [videoInfoMap, setVideoInfoMap] = useState<Map<string, VideoInfo>>(
     new Map()
   );
-  const [attemptedSources, setAttemptedSources] = useState<Set<string>>(
-    new Set()
-  );
-
-  // 使用 ref 来避免闭包问题
-  const attemptedSourcesRef = useRef<Set<string>>(new Set());
-  const videoInfoMapRef = useRef<Map<string, VideoInfo>>(new Map());
-
-  // 同步状态到 ref
-  useEffect(() => {
-    attemptedSourcesRef.current = attemptedSources;
-  }, [attemptedSources]);
-
-  useEffect(() => {
-    videoInfoMapRef.current = videoInfoMap;
-  }, [videoInfoMap]);
+  const probes = useRef<ReturnType<typeof createProbeQueue> | null>(null);
 
   // 主要的 tab 状态：'episodes' 或 'sources'
   // 当只有一集时默认展示 "换源"，并隐藏 "选集" 标签
@@ -104,71 +90,6 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
     return currentPage;
   }, [currentPage, descending, pageCount]);
 
-  // 获取视频信息的函数 - 移除 attemptedSources 依赖避免不必要的重新创建
-  const getVideoInfo = useCallback(async (source: SearchResult) => {
-    const sourceKey = `${source.source}-${source.id}`;
-
-    // 使用 ref 获取最新的状态，避免闭包问题
-    if (attemptedSourcesRef.current.has(sourceKey)) {
-      return;
-    }
-
-    // 获取第一集的URL
-    if (!source.episodes || source.episodes.length === 0) {
-      return;
-    }
-    const episodeUrl =
-      source.episodes.length > 1 ? source.episodes[1] : source.episodes[0];
-
-    // 标记为已尝试
-    setAttemptedSources((prev) => new Set(prev).add(sourceKey));
-
-    try {
-      const info = await getVideoResolutionFromM3u8(episodeUrl);
-      setVideoInfoMap((prev) => new Map(prev).set(sourceKey, info));
-    } catch (error) {
-      // 失败时保存错误状态
-      setVideoInfoMap((prev) =>
-        new Map(prev).set(sourceKey, {
-          quality: '错误',
-          loadSpeed: '未知',
-          pingTime: 0,
-          hasError: true,
-        })
-      );
-    }
-  }, []);
-
-  // 当有预计算结果时，先合并到videoInfoMap中
-  useEffect(() => {
-    if (precomputedVideoInfo && precomputedVideoInfo.size > 0) {
-      // 原子性地更新两个状态，避免时序问题
-      setVideoInfoMap((prev) => {
-        const newMap = new Map(prev);
-        precomputedVideoInfo.forEach((value, key) => {
-          newMap.set(key, value);
-        });
-        return newMap;
-      });
-
-      setAttemptedSources((prev) => {
-        const newSet = new Set(prev);
-        precomputedVideoInfo.forEach((info, key) => {
-          if (!info.hasError) {
-            newSet.add(key);
-          }
-        });
-        return newSet;
-      });
-
-      // 同步更新 ref，确保 getVideoInfo 能立即看到更新
-      precomputedVideoInfo.forEach((info, key) => {
-        if (!info.hasError) {
-          attemptedSourcesRef.current.add(key);
-        }
-      });
-    }
-  }, [precomputedVideoInfo]);
 
   // 读取本地“优选和测速”开关，默认开启
   const [optimizationEnabled] = useState<boolean>(() => {
@@ -185,35 +106,33 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
     return true;
   });
 
-  // 当切换到换源tab并且有源数据时，异步获取视频信息 - 移除 attemptedSources 依赖避免循环触发
+  // Keep one queue across arriving search batches. Unmeasured sources are
+  // still selectable, and leaving the tab cancels active HLS probes.
   useEffect(() => {
-    const fetchVideoInfosInBatches = async () => {
-      if (
-        !optimizationEnabled || // 若关闭测速则直接退出
-        activeTab !== 'sources' ||
-        availableSources.length === 0
-      )
-        return;
-
-      // 筛选出尚未测速的播放源
-      const pendingSources = availableSources.filter((source) => {
-        const sourceKey = `${source.source}-${source.id}`;
-        return !attemptedSourcesRef.current.has(sourceKey);
-      });
-
-      if (pendingSources.length === 0) return;
-
-      const batchSize = Math.ceil(pendingSources.length / 2);
-
-      for (let start = 0; start < pendingSources.length; start += batchSize) {
-        const batch = pendingSources.slice(start, start + batchSize);
-        await Promise.all(batch.map(getVideoInfo));
+    if (!optimizationEnabled || activeTab !== 'sources') return;
+    const queue = createProbeQueue(async (url, signal) => {
+      try {
+        const info = await getVideoResolutionFromM3u8(url, signal);
+        if (!signal.aborted) setVideoInfoMap(prev => new Map(prev).set(url, info));
+      } catch {
+        if (!signal.aborted) setVideoInfoMap(prev => new Map(prev).set(url, {
+          quality: '未知', loadSpeed: '未知', pingTime: 0, hasError: true,
+        }));
       }
+    });
+    probes.current = queue;
+    return () => {
+      queue.stop();
+      probes.current = null;
     };
+  }, [activeTab, optimizationEnabled]);
 
-    fetchVideoInfosInBatches();
-    // 依赖项保持与之前一致
-  }, [activeTab, availableSources, getVideoInfo, optimizationEnabled]);
+  useEffect(() => {
+    const pending = availableSources.map(probeUrl).filter(url =>
+      url && !precomputedVideoInfo?.has(url) && !videoInfoMap.has(url)
+    );
+    probes.current?.add(pending);
+  }, [activeTab, availableSources, optimizationEnabled, precomputedVideoInfo, videoInfoMap]);
 
   // 升序分页标签
   const categoriesAsc = useMemo(() => {
@@ -459,7 +378,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
             !sourceSearchError &&
             availableSources.length > 0 && (
               <div className='flex-1 overflow-y-auto space-y-2 pb-20'>
-                {availableSources
+                {availableSources.slice()
                   .sort((a, b) => {
                     const aIsCurrent =
                       a.source?.toString() === currentSource?.toString() &&
@@ -520,8 +439,8 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                               )}
                             </div>
                             {(() => {
-                              const sourceKey = `${source.source}-${source.id}`;
-                              const videoInfo = videoInfoMap.get(sourceKey);
+                              const url = probeUrl(source);
+                              const videoInfo = precomputedVideoInfo?.get(url) || videoInfoMap.get(url);
 
                               if (videoInfo && videoInfo.quality !== '未知') {
                                 if (videoInfo.hasError) {
@@ -573,8 +492,8 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                           {/* 网络信息 - 底部 */}
                           <div className='flex items-end h-6'>
                             {(() => {
-                              const sourceKey = `${source.source}-${source.id}`;
-                              const videoInfo = videoInfoMap.get(sourceKey);
+                              const url = probeUrl(source);
+                              const videoInfo = precomputedVideoInfo?.get(url) || videoInfoMap.get(url);
                               if (videoInfo) {
                                 if (!videoInfo.hasError) {
                                   return (

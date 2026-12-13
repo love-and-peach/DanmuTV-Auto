@@ -2,7 +2,7 @@
 
 搜索影片并开始播放，播放器会在后台匹配中文弹幕。已有的手动设置优先，匹配失败时仍可继续看电影。弹幕是观众评论，中文字幕取决于片源。
 
-本仓库由 [zjr-cyber](https://github.com/zjr-cyber) 独立维护，基于 [hsq1820/DanmuTV（937a85b）](https://github.com/hsq1820/DanmuTV/tree/937a85bf5c86521228b7a6617945a3e53df10ed1) 修改。DanmuTV Team 在 [MoonTechLab/LunaTV（MoonTV）](https://github.com/MoonTechLab/LunaTV) 基础上开发了桌面播放器和弹幕系统。本改版未经上游官方背书。
+本仓库由 [love-and-peach](https://github.com/love-and-peach) 独立维护，基于 [hsq1820/DanmuTV（937a85b）](https://github.com/hsq1820/DanmuTV/tree/937a85bf5c86521228b7a6617945a3e53df10ed1) 修改。DanmuTV Team 在 [MoonTechLab/LunaTV（MoonTV）](https://github.com/MoonTechLab/LunaTV) 基础上开发了桌面播放器和弹幕系统。本改版未经上游官方背书。
 
 ## 这次改了什么
 
@@ -13,6 +13,11 @@
 | 播放与设置 | 增加可记忆的自动弹幕开关，保留手动选择和分集设置，等待片长就绪后匹配，保留片源已有的跨域响应头。 |
 | Windows 便携版 | 增加便携构建选项，隔离用户数据，补充离线测试和联网验证脚本。 |
 | 播放稳定性 | 修复切集后旧弹幕回写、对轴不累加、取消过滤后弹幕无法恢复、批量导入缺少入口和本机端口冲突等问题。 |
+| 榜单与分页 | 三个热门榜单独立加载。分类页提前获取下一页，失败时可以重试同一页，切换筛选后忽略旧请求。海报加载失败时显示占位提示。 |
+| 搜索与收藏 | 分批显示搜索结果，切换关键词时取消旧请求。聚合卡片显示年份和片源数量。测速排名不再阻止用户从收藏或历史打开指定片源。 |
+| 选源与续播 | 优选时参考同名电影的片长，换源失败可重试，保留原进度与跳过设置。手动选集优先于待执行的连播。重复启动同一个便携版时复用原窗口。 |
+
+默认使用自动线路获取热门榜单，直连较慢或失败时尝试项目已有的两条 CDN。手动选择数据源后只使用指定线路。榜单缓存 15 分钟，之后先显示一天内的缓存并在后台更新。公开榜单在本机最多保存最近 10 页。启动时的片源测速延后执行，最多同时测试 6 个片源。
 
 沿用上游的 58 条第三方片源配置、测速、搜索和本地弹幕导入。片源可能失效，仓库不托管电影，也未逐一核实第三方内容授权。请仅访问有权使用的内容。
 
@@ -281,7 +286,7 @@ DanmuTV/
 - 本改版采用非商业许可。
 - 所有资源来自互联网公开聚合，不存储任何影视资源
 - 请遵守当地法律法规，支持正版
-- 如需提出版权异议，可以通过 [GitHub 版权投诉渠道](https://docs.github.com/en/site-policy/content-removal-policies/dmca-takedown-policy) 联系平台。如希望直接提出移除某个片源的修改，也可向[本改版仓库](https://github.com/zjr-cyber/DanmuTV-Auto/pulls) 提交 Pull Request。请勿公开个人证件或私密信息。
+- 如需提出版权异议，可以通过 [GitHub 版权投诉渠道](https://docs.github.com/en/site-policy/content-removal-policies/dmca-takedown-policy) 联系平台。如希望直接提出移除某个片源的修改，也可向[本改版仓库](https://github.com/love-and-peach/DanmuTV-Auto/pulls) 提交 Pull Request。请勿公开个人证件或私密信息。
 
 ## 📄 许可证
 

@@ -13,12 +13,9 @@ interface DoubanApiResponse {
 }
 
 async function fetchDoubanData(url: string): Promise<DoubanApiResponse> {
-  // 通过 Cors Proxy By Zwei 转发豆瓣API
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000); // 10秒超时
-  const proxyUrl = `https://cors.zme.ink/${encodeURIComponent(url)}`;
   const fetchOptions = {
-    signal: controller.signal,
+    signal: AbortSignal.timeout(6000),
+    redirect: 'error' as const,
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
@@ -26,17 +23,9 @@ async function fetchDoubanData(url: string): Promise<DoubanApiResponse> {
       Accept: 'application/json, text/plain, */*',
     },
   };
-  try {
-    const response = await fetch(proxyUrl, fetchOptions);
-    clearTimeout(timeoutId);
-    if (!response.ok) {
-      throw new Error(`HTTP error! Status: ${response.status}`);
-    }
-    return await response.json();
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
-  }
+  const response = await fetch(url, fetchOptions);
+  if (!response.ok) throw new Error('榜单请求失败');
+  return response.json();
 }
 
 export const runtime = 'edge';
@@ -83,7 +72,7 @@ export async function GET(request: Request) {
     return handleTop250(pageStart);
   }
 
-  const target = `https://movie.douban.com/j/search_subjects?type=${type}&tag=${tag}&sort=recommend&page_limit=${pageSize}&page_start=${pageStart}`;
+  const target = `https://movie.douban.com/j/search_subjects?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageSize}&page_start=${pageStart}`;
 
   try {
     // 调用豆瓣 API
@@ -124,11 +113,9 @@ function handleTop250(pageStart: number) {
   const target = `https://movie.douban.com/top250?start=${pageStart}&filter=`;
 
   // 直接使用 fetch 获取 HTML 页面
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
-
   const fetchOptions = {
-    signal: controller.signal,
+    signal: AbortSignal.timeout(6000),
+    redirect: 'error' as const,
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
@@ -140,7 +127,6 @@ function handleTop250(pageStart: number) {
 
   return fetch(target, fetchOptions)
     .then(async (fetchResponse) => {
-      clearTimeout(timeoutId);
 
       if (!fetchResponse.ok) {
         throw new Error(`HTTP error! Status: ${fetchResponse.status}`);
@@ -189,7 +175,6 @@ function handleTop250(pageStart: number) {
       });
     })
     .catch((error) => {
-      clearTimeout(timeoutId);
       return NextResponse.json(
         {
           error: '获取豆瓣 Top250 数据失败',

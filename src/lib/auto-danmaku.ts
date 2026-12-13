@@ -18,6 +18,12 @@ function key(name: string) {
     .replace(/[\s·:：。!！,，-]/g, '');
 }
 
+function runtimeSeconds(row: Row) {
+  const stamp = String(row.coverInfo?.duration || '');
+  return /^\d{1,2}:[0-5]\d:[0-5]\d$/.test(stamp)
+    ? stamp.split(':').reduce((a,b) => a*60 + Number(b), 0) : 0;
+}
+
 // Only use identifiers from the catalogue. Never follow a URL supplied by a row.
 export function match(rows: Row[], q: Query) {
   const titleKey = key(q.title);
@@ -26,9 +32,7 @@ export function match(rows: Row[], q: Query) {
     key(r.titleTxt) === titleKey && String(r.cat_id) === (q.episode ? '2' : '1'));
   const dated = candidates.filter(r => q.year && String(r.year) === q.year);
   const pool = (dated.length ? dated : candidates).filter(r => {
-    const stamp = String(r.coverInfo?.duration || '');
-    const seconds = /^\d{1,2}:[0-5]\d:[0-5]\d$/.test(stamp)
-      ? stamp.split(':').reduce((a,b) => a*60 + Number(b), 0) : 0;
+    const seconds = runtimeSeconds(r);
     const comparable = !q.episode && seconds > 0 && q.duration > 0;
     if (comparable && Math.abs(seconds - q.duration) > 150) return false;
     // Reissues can have a different year. Require corroborating runtime.
@@ -61,5 +65,18 @@ export async function lookup(q: Query, signal: AbortSignal) {
   if (!response.ok) throw new Error('目录暂不可用');
   const json = await response.json();
   if (json.code !== 0) throw new Error('目录查询失败');
-  return match(json.data?.longData?.rows || [], q);
+  const rows: Row[] = Array.isArray(json.data?.longData?.rows) ? json.data.longData.rows : [];
+  const result = match(rows, q);
+  const films = !result && !q.episode && q.duration > 0 ? rows.filter(row =>
+    typeof row?.titleTxt === 'string' && key(row.titleTxt) === key(q.title) && String(row.cat_id) === '1'
+  ) : [];
+  // Only diagnose runtime when every same-title entry has a known, conflicting length.
+  const durationMismatch = films.length > 0 && films.every(row => {
+    const seconds = runtimeSeconds(row);
+    return seconds > 0 && Math.abs(seconds - q.duration) > 150;
+  });
+  const expected = durationMismatch ? new Set(films.map(runtimeSeconds)) : new Set<number>();
+  return expected.size === 1
+    ? { result, durationMismatch, expectedDuration: Array.from(expected)[0] }
+    : { result, durationMismatch };
 }

@@ -14,8 +14,8 @@ export async function POST(req: NextRequest) {
   }
   try {
     const signal = AbortSignal.any([req.signal, AbortSignal.timeout(12000)]);
-    const result = await lookup({ title, year, episode, duration }, signal);
-    return NextResponse.json({ result }, { headers: { 'Cache-Control': 'no-store' } });
+    const response = await lookup({ title, year, episode, duration }, signal);
+    return NextResponse.json(response, { headers: { 'Cache-Control': 'no-store' } });
   } catch {
     return NextResponse.json({ error: '目录暂不可用' }, { status: 502 });
   }

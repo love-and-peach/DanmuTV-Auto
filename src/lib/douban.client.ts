@@ -1,30 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any,no-console,no-case-declarations */
 
-import { DoubanItem, DoubanResult } from './types';
+import type { DoubanItem, DoubanResult } from './types';
 
-interface DoubanCategoriesParams {
-  kind: 'tv' | 'movie';
-  category: string;
-  type: string;
-  pageLimit?: number;
-  pageStart?: number;
-}
-
-interface DoubanCategoryApiResponse {
-  total: number;
-  items: Array<{
-    id: string;
-    title: string;
-    card_subtitle: string;
-    pic: {
-      large: string;
-      normal: string;
-    };
-    rating: {
-      value: number;
-    };
-  }>;
-}
+import { cachedCategory, firstCategory, parseCategory, type Category, type CategoryPreview } from './catalog';
 
 interface DoubanListApiResponse {
   total: number;
@@ -59,11 +37,9 @@ interface DoubanRecommendApiResponse {
  */
 async function fetchWithTimeout(
   url: string,
-  proxyUrl: string
+  proxyUrl: string,
+  signal: AbortSignal = AbortSignal.timeout(10000)
 ): Promise<Response> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000); // 10秒超时
-
   // 检查是否使用代理
   const finalUrl =
     proxyUrl === 'https://cors-anywhere.com/'
@@ -73,7 +49,7 @@ async function fetchWithTimeout(
       : url;
 
   const fetchOptions: RequestInit = {
-    signal: controller.signal,
+    signal, credentials: 'omit',
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
@@ -82,18 +58,12 @@ async function fetchWithTimeout(
     },
   };
 
-  try {
-    const response = await fetch(finalUrl, fetchOptions);
-    clearTimeout(timeoutId);
-    return response;
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
-  }
+  return fetch(finalUrl, fetchOptions);
 }
 
 function getDoubanProxyConfig(): {
   proxyType:
+    | 'auto'
     | 'direct'
     | 'cors-proxy-zwei'
     | 'cmliussss-cdn-tencent'
@@ -105,7 +75,7 @@ function getDoubanProxyConfig(): {
   const doubanProxyType =
     localStorage.getItem('doubanDataSource') ||
     (window as any).RUNTIME_CONFIG?.DOUBAN_PROXY_TYPE ||
-    'cmliussss-cdn-tencent';
+    'auto';
   const doubanProxy =
     localStorage.getItem('doubanProxyUrl') ||
     (window as any).RUNTIME_CONFIG?.DOUBAN_PROXY ||
@@ -116,107 +86,46 @@ function getDoubanProxyConfig(): {
   };
 }
 
-/**
- * 浏览器端豆瓣分类数据获取函数
- */
-export async function fetchDoubanCategories(
-  params: DoubanCategoriesParams,
-  proxyUrl: string,
-  useTencentCDN = false,
-  useAliCDN = false
-): Promise<DoubanResult> {
-  const { kind, category, type, pageLimit = 20, pageStart = 0 } = params;
-
-  // 验证参数
-  if (!['tv', 'movie'].includes(kind)) {
-    throw new Error('kind 参数必须是 tv 或 movie');
-  }
-
-  if (!category || !type) {
-    throw new Error('category 和 type 参数不能为空');
-  }
-
-  if (pageLimit < 1 || pageLimit > 100) {
-    throw new Error('pageLimit 必须在 1-100 之间');
-  }
-
-  if (pageStart < 0) {
-    throw new Error('pageStart 不能小于 0');
-  }
-
-  const target = useTencentCDN
-    ? `https://m.douban.cmliussss.net/rexxar/api/v2/subject/recent_hot/${kind}?start=${pageStart}&limit=${pageLimit}&category=${category}&type=${type}`
-    : useAliCDN
-    ? `https://m.douban.cmliussss.com/rexxar/api/v2/subject/recent_hot/${kind}?start=${pageStart}&limit=${pageLimit}&category=${category}&type=${type}`
-    : `https://m.douban.com/rexxar/api/v2/subject/recent_hot/${kind}?start=${pageStart}&limit=${pageLimit}&category=${category}&type=${type}`;
-
-  try {
-    const response = await fetchWithTimeout(
-      target,
-      useTencentCDN || useAliCDN ? '' : proxyUrl
-    );
-
-    if (!response.ok) {
-      throw new Error(`HTTP error! Status: ${response.status}`);
-    }
-
-    const doubanData: DoubanCategoryApiResponse = await response.json();
-
-    // 转换数据格式
-    const list: DoubanItem[] = doubanData.items.map((item) => ({
-      id: item.id,
-      title: item.title,
-      poster: item.pic?.normal || item.pic?.large || '',
-      rate: item.rating?.value ? item.rating.value.toFixed(1) : '',
-      year: item.card_subtitle?.match(/(\d{4})/)?.[1] || '',
-    }));
-
-    return {
-      code: 200,
-      message: '获取成功',
-      list: list,
-    };
-  } catch (error) {
-    // 触发全局错误提示
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('globalError', {
-          detail: { message: '获取豆瓣分类数据失败' },
-        })
-      );
-    }
-    throw new Error(`获取豆瓣分类数据失败: ${(error as Error).message}`);
-  }
+export function canPrefetchCategory() {
+  // 自定义代理不缓存，提前请求会使同一页被下载两遍。
+  return getDoubanProxyConfig().proxyType !== 'custom';
 }
 
-/**
- * 统一的豆瓣分类数据获取函数，根据代理设置选择使用服务端 API 或客户端代理获取
- */
-export async function getDoubanCategories(
-  params: DoubanCategoriesParams
-): Promise<DoubanResult> {
-  const { kind, category, type, pageLimit = 20, pageStart = 0 } = params;
+export function getDoubanCategories(params: Category, onPreview?: CategoryPreview) {
+  const {kind, category, type, pageLimit = 25, pageStart = 0} = params;
   const { proxyType, proxyUrl } = getDoubanProxyConfig();
-
-  switch (proxyType) {
-    case 'cors-proxy-zwei':
-      return fetchDoubanCategories(params, 'https://ciao-cors.is-an.org/');
-    case 'cmliussss-cdn-tencent':
-      return fetchDoubanCategories(params, '', true, false);
-    case 'cmliussss-cdn-ali':
-      return fetchDoubanCategories(params, '', false, true);
-    case 'cors-anywhere':
-      return fetchDoubanCategories(params, 'https://cors-anywhere.com/');
-    case 'custom':
-      return fetchDoubanCategories(params, proxyUrl);
-    case 'direct':
-    default:
-      const response = await fetch(
-        `/api/douban/categories?kind=${kind}&category=${category}&type=${type}&limit=${pageLimit}&start=${pageStart}`
-      );
-
-      return response.json();
+  const query = new URLSearchParams({
+    start: String(pageStart), limit: String(pageLimit), category, type,
+  });
+  const path = '/rexxar/api/v2/subject/recent_hot/' + kind + '?' + query;
+  const read = (url: string, local = false) => async (signal: AbortSignal) => {
+    const response = await fetch(url, {signal, credentials:'omit', referrerPolicy:'no-referrer'});
+    if (!response.ok) throw new Error('榜单请求失败 ' + response.status);
+    const body = await response.json();
+    const data = local ? body : parseCategory(body);
+    if (!Array.isArray(data?.list) || (!data.list.length && (!pageStart || pageStart < data.total))) {
+      throw new Error('榜单数据缺失');
+    }
+    return data;
+  };
+  const direct = read('/api/douban/categories?kind=' + kind + '&' + query, true);
+  const tencent = read('https://m.douban.cmliussss.net' + path);
+  const ali = read('https://m.douban.cmliussss.com' + path);
+  const source = 'https://m.douban.com' + path;
+  // Only automatic mode contacts multiple providers. Keep private proxy choices isolated.
+  if (proxyType === 'custom') {
+    return firstCategory([read(proxyUrl ? proxyUrl + encodeURIComponent(source) : source)]);
   }
+  const routes = {
+    auto: [direct, tencent, ali],
+    direct: [direct],
+    'cmliussss-cdn-tencent': [tencent],
+    'cmliussss-cdn-ali': [ali],
+    'cors-proxy-zwei': [read('https://ciao-cors.is-an.org/' + encodeURIComponent(source))],
+    'cors-anywhere': [read('https://cors-anywhere.com/' + source)],
+  };
+  const key = [proxyType, kind, query.toString()].join(':');
+  return cachedCategory(key, () => firstCategory(routes[proxyType] || routes.auto), onPreview);
 }
 
 interface DoubanListParams {
@@ -233,6 +142,11 @@ export async function getDoubanList(
   const { proxyType, proxyUrl } = getDoubanProxyConfig();
 
   switch (proxyType) {
+    case 'auto':
+      return firstCategory([
+        signal => fetchDoubanList(params, '', true, false, signal),
+        signal => fetchDoubanList(params, '', false, true, signal),
+      ]);
     case 'cors-proxy-zwei':
       return fetchDoubanList(params, 'https://ciao-cors.is-an.org/');
     case 'cmliussss-cdn-tencent':
@@ -246,7 +160,8 @@ export async function getDoubanList(
     case 'direct':
     default:
       const response = await fetch(
-        `/api/douban?tag=${tag}&type=${type}&pageSize=${pageLimit}&pageStart=${pageStart}`
+        `/api/douban?tag=${encodeURIComponent(tag)}&type=${type}&pageSize=${pageLimit}&pageStart=${pageStart}`,
+        { signal: AbortSignal.timeout(6200) }
       );
 
       return response.json();
@@ -257,7 +172,8 @@ export async function fetchDoubanList(
   params: DoubanListParams,
   proxyUrl: string,
   useTencentCDN = false,
-  useAliCDN = false
+  useAliCDN = false,
+  signal: AbortSignal = AbortSignal.timeout(6200)
 ): Promise<DoubanResult> {
   const { tag, type, pageLimit = 20, pageStart = 0 } = params;
 
@@ -279,15 +195,16 @@ export async function fetchDoubanList(
   }
 
   const target = useTencentCDN
-    ? `https://movie.douban.cmliussss.net/j/search_subjects?type=${type}&tag=${tag}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`
+    ? `https://movie.douban.cmliussss.net/j/search_subjects?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`
     : useAliCDN
-    ? `https://movie.douban.cmliussss.com/j/search_subjects?type=${type}&tag=${tag}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`
-    : `https://movie.douban.com/j/search_subjects?type=${type}&tag=${tag}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
+    ? `https://movie.douban.cmliussss.com/j/search_subjects?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`
+    : `https://movie.douban.com/j/search_subjects?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
 
   try {
     const response = await fetchWithTimeout(
       target,
-      useTencentCDN || useAliCDN ? '' : proxyUrl
+      useTencentCDN || useAliCDN ? '' : proxyUrl,
+      signal
     );
 
     if (!response.ok) {
@@ -311,14 +228,6 @@ export async function fetchDoubanList(
       list: list,
     };
   } catch (error) {
-    // 触发全局错误提示
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('globalError', {
-          detail: { message: '获取豆瓣列表数据失败' },
-        })
-      );
-    }
     throw new Error(`获取豆瓣分类数据失败: ${(error as Error).message}`);
   }
 }
@@ -354,6 +263,8 @@ export async function getDoubanRecommends(
   const { proxyType, proxyUrl } = getDoubanProxyConfig();
 
   switch (proxyType) {
+    case 'auto':
+      return fetchDoubanRecommends(params, '', true, false);
     case 'cors-proxy-zwei':
       return fetchDoubanRecommends(params, 'https://ciao-cors.is-an.org/');
     case 'cmliussss-cdn-tencent':

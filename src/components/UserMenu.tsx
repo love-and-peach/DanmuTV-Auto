@@ -34,7 +34,7 @@ export const UserMenu: React.FC = () => {
   const [enableOptimization, setEnableOptimization] = useState(true);
   const [enableImageProxy, setEnableImageProxy] = useState(false);
   const [doubanDataSource, setDoubanDataSource] = useState(
-    'cmliussss-cdn-tencent'
+    'auto'
   );
   const [doubanImageProxyType, setDoubanImageProxyType] = useState(
     'cmliussss-cdn-tencent'
@@ -46,6 +46,7 @@ export const UserMenu: React.FC = () => {
 
   // 豆瓣数据源选项
   const doubanDataSourceOptions = [
+    { value: 'auto', label: '自动（热门榜单慢时切换线路）' },
     { value: 'direct', label: '直连（服务器直接请求豆瓣）' },
     { value: 'cors-proxy-zwei', label: 'Cors Proxy By Zwei' },
     {
@@ -153,7 +154,7 @@ export const UserMenu: React.FC = () => {
       const savedDoubanDataSource = localStorage.getItem('doubanDataSource');
       const defaultDoubanDataSourceType =
         (window as any).RUNTIME_CONFIG?.DOUBAN_PROXY_TYPE ||
-        'cors-proxy-zwei'; // 默认使用 Cors Proxy By Zwei
+        'auto';
       if (savedDoubanDataSource !== null) {
         setDoubanDataSource(savedDoubanDataSource);
       } else if (defaultDoubanDataSourceType) {
@@ -165,7 +166,7 @@ export const UserMenu: React.FC = () => {
       );
       const defaultDoubanImageProxyType =
         (window as any).RUNTIME_CONFIG?.DOUBAN_IMAGE_PROXY_TYPE ||
-        'direct'; // 默认直连
+        'cmliussss-cdn-tencent';
       if (savedDoubanImageProxyType !== null) {
         setDoubanImageProxyType(savedDoubanImageProxyType);
       } else if (defaultDoubanImageProxyType) {
@@ -388,8 +389,8 @@ export const UserMenu: React.FC = () => {
     setDoubanProxyUrl(defaultDoubanProxy);
     setEnableImageProxy(!!defaultImageProxy);
     setImageProxyUrl(defaultImageProxy);
-    setDoubanDataSource('cors-proxy-zwei'); // 重置为 Cors Proxy By Zwei
-    setDoubanImageProxyType('direct'); // 重置为直连
+    setDoubanDataSource('auto');
+    setDoubanImageProxyType('cmliussss-cdn-tencent');
 
     if (typeof window !== 'undefined') {
       localStorage.setItem('defaultAggregateSearch', JSON.stringify(true));
@@ -400,8 +401,8 @@ export const UserMenu: React.FC = () => {
         JSON.stringify(!!defaultImageProxy)
       );
       localStorage.setItem('imageProxyUrl', defaultImageProxy);
-      localStorage.setItem('doubanDataSource', 'cors-proxy-zwei');
-      localStorage.setItem('doubanImageProxyType', 'direct');
+      localStorage.setItem('doubanDataSource', 'auto');
+      localStorage.setItem('doubanImageProxyType', 'cmliussss-cdn-tencent');
     }
   };
 
