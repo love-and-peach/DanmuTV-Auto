@@ -52,9 +52,12 @@ import { searchFromAllSources, getVideoDetail, toSearchResult } from '@/lib/clie
 import { matchesWork } from '@/lib/search-ranking';
 import { episodeLabel, formatMedia, mergeMedia, summarizeMedia, versionIndex } from '@/lib/media-language';
 import { createPlaySession, resumePosition, shouldUseSavedComments } from '@/lib/play-session';
-import { alternateEdition, collectPlaySources, preferMovieDuration, probeUrl } from '@/lib/play-sources';
+import { alternateEdition, collectPlaySources } from '@/lib/play-sources';
+import { rankStreams } from '@/lib/stream-ranking';
+import { checks, measurements, urlsFor } from '@/lib/stream-checks';
+import { watchProgress } from '@/lib/stream-cache';
 import { SearchResult } from '@/lib/types';
-import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
+import { type StreamInfo, processImageUrl } from '@/lib/utils';
 
 import EpisodeSelector from '@/components/EpisodeSelector';
 import { triggerGlobalError } from '@/components/GlobalErrorIndicator';
@@ -1220,10 +1223,10 @@ function PlayPageClient() {
     return true;
   });
 
-  // 保存优选时的测速结果，避免EpisodeSelector重复测速
-  const [precomputedVideoInfo, setPrecomputedVideoInfo] = useState<
-    Map<string, { quality: string; loadSpeed: string; pingTime: number }>
-  >(new Map());
+  const [precomputedVideoInfo, setPrecomputedVideoInfo] = useState(new Map<string, StreamInfo>());
+  const [failedUrls, setFailedUrls] = useState(new Set<string>());
+  const lastPosition = useRef(0);
+  const [autoNotice, setAutoNotice] = useState('');
 
   // 折叠状态（仅在 lg 及以上屏幕有效）
   const [isEpisodeSelectorCollapsed, setIsEpisodeSelectorCollapsed] =
@@ -1370,164 +1373,22 @@ function PlayPageClient() {
   // 工具函数（Utils）
   // -----------------------------------------------------------------------------
 
-  // 播放源优选函数
+  // Cache hits from hovering are usable immediately. Limit the startup budget,
+  // then finish testing alternatives independently of video playback.
   const preferBestSource = async (
     sources: SearchResult[], signal: AbortSignal, latest: () => SearchResult[]
-  ): Promise<SearchResult> => {
-    // Bound startup work and share measurements with the switcher. Different
-    // providers can point to the same media URL.
-    const unique = new Map<string, SearchResult>();
-    for (const source of sources) {
-      const url = probeUrl(source);
-      if (url && !unique.has(url)) unique.set(url, source);
-      if (unique.size === 3) break;
+  ) => {
+    const urls = urlsFor(sources, 0);
+    const budget = AbortSignal.any([signal, AbortSignal.timeout(2400)]);
+    const warm = urls.some(url => checks.read(url)?.status === 'ok');
+    if (!warm || urls.slice(0, 3).some(url => !checks.read(url))) {
+      await checks.scan(urls.slice(0, warm ? 3 : 6), warm ? AbortSignal.any([signal, AbortSignal.timeout(650)]) : budget);
     }
-    if (unique.size < 2) return sources[0];
-    const budget = AbortSignal.any([signal, AbortSignal.timeout(1800)]);
-    const durations = new Map<string, number>();
-    const measurements = new Map<string, {
-      quality: string; loadSpeed: string; pingTime: number; hasError?: boolean;
-    }>();
-    const results = await Promise.all(Array.from(unique, async ([url, source]) => {
-      try {
-        const testResult = await getVideoResolutionFromM3u8(url, budget, seconds => durations.set(url, seconds));
-        measurements.set(url, testResult);
-        return { source, testResult };
-      } catch {
-        // Timeout does not imply the stream cannot be played.
-        measurements.set(url, { quality: '未知', loadSpeed: '未知', pingTime: 0, hasError: true });
-        return null;
-      }
-    }));
     signal.throwIfAborted();
-    setPrecomputedVideoInfo(measurements);
-    const candidates = preferMovieDuration(latest(), durations);
-    const accepted = new Set(candidates.map(probeUrl));
-    const successfulResults = results.filter(result => result !== null)
-      .filter(result => accepted.has(probeUrl(result.source)));
-    if (!successfulResults.length) return candidates[0] || sources[0];
-
-    // 找出所有有效速度的最大值，用于线性映射
-    const validSpeeds = successfulResults
-      .map((result) => {
-        const speedStr = result.testResult.loadSpeed;
-        if (speedStr === '未知' || speedStr === '测量中...') return 0;
-
-        const match = speedStr.match(/^([\d.]+)\s*(KB\/s|MB\/s)$/);
-        if (!match) return 0;
-
-        const value = parseFloat(match[1]);
-        const unit = match[2];
-        return unit === 'MB/s' ? value * 1024 : value; // 统一转换为 KB/s
-      })
-      .filter((speed) => speed > 0);
-
-    const maxSpeed = validSpeeds.length > 0 ? Math.max(...validSpeeds) : 1024; // 默认1MB/s作为基准
-
-    // 找出所有有效延迟的最小值和最大值，用于线性映射
-    const validPings = successfulResults
-      .map((result) => result.testResult.pingTime)
-      .filter((ping) => ping > 0);
-
-    const minPing = validPings.length > 0 ? Math.min(...validPings) : 50;
-    const maxPing = validPings.length > 0 ? Math.max(...validPings) : 1000;
-
-    // 计算每个结果的评分
-    const resultsWithScore = successfulResults.map((result) => ({
-      ...result,
-      score: calculateSourceScore(
-        result.testResult,
-        maxSpeed,
-        minPing,
-        maxPing
-      ),
-    }));
-
-    // 按综合评分排序，选择最佳播放源
-    resultsWithScore.sort((a, b) => b.score - a.score);
-
-    console.log('播放源评分排序结果:');
-    resultsWithScore.forEach((result, index) => {
-      console.log(
-        `${index + 1}. ${
-          result.source.source_name
-        } - 评分: ${result.score.toFixed(2)} (${result.testResult.quality}, ${
-          result.testResult.loadSpeed
-        }, ${result.testResult.pingTime}ms)`
-      );
-    });
-
-    return resultsWithScore[0].source;
-  };
-
-  // 计算播放源综合评分
-  const calculateSourceScore = (
-    testResult: {
-      quality: string;
-      loadSpeed: string;
-      pingTime: number;
-    },
-    maxSpeed: number,
-    minPing: number,
-    maxPing: number
-  ): number => {
-    let score = 0;
-
-    // 分辨率评分 (40% 权重)
-    const qualityScore = (() => {
-      switch (testResult.quality) {
-        case '4K':
-          return 100;
-        case '2K':
-          return 85;
-        case '1080p':
-          return 75;
-        case '720p':
-          return 60;
-        case '480p':
-          return 40;
-        case 'SD':
-          return 20;
-        default:
-          return 0;
-      }
-    })();
-    score += qualityScore * 0.4;
-
-    // 下载速度评分 (40% 权重) - 基于最大速度线性映射
-    const speedScore = (() => {
-      const speedStr = testResult.loadSpeed;
-      if (speedStr === '未知' || speedStr === '测量中...') return 30;
-
-      // 解析速度值
-      const match = speedStr.match(/^([\d.]+)\s*(KB\/s|MB\/s)$/);
-      if (!match) return 30;
-
-      const value = parseFloat(match[1]);
-      const unit = match[2];
-      const speedKBps = unit === 'MB/s' ? value * 1024 : value;
-
-      // 基于最大速度线性映射，最高100分
-      const speedRatio = speedKBps / maxSpeed;
-      return Math.min(100, Math.max(0, speedRatio * 100));
-    })();
-    score += speedScore * 0.4;
-
-    // 网络延迟评分 (20% 权重) - 基于延迟范围线性映射
-    const pingScore = (() => {
-      const ping = testResult.pingTime;
-      if (ping <= 0) return 0; // 无效延迟给默认分
-
-      // 如果所有延迟都相同，给满分
-      if (maxPing === minPing) return 100;
-
-      // 线性映射：最低延迟=100分，最高延迟=0分
-      const pingRatio = (maxPing - ping) / (maxPing - minPing);
-      return Math.min(100, Math.max(0, pingRatio * 100));
-    })();
-    score += pingScore * 0.2;
-
-    return Math.round(score * 100) / 100; // 保留两位小数
+    const candidates = latest().length ? latest() : sources;
+    const info = measurements(urlsFor(candidates, 0));
+    setPrecomputedVideoInfo(info);
+    return rankStreams(candidates, info, 0)[0];
   };
 
 
@@ -1714,6 +1575,7 @@ function PlayPageClient() {
 
   const selectSource = (source: SearchResult, index: number, time: number) => {
     sessionRef.current?.stop();
+    lastPosition.current = time;
     resumeTimeRef.current = time;
     setError(null);
     setShowAlternatives(false);
@@ -1758,8 +1620,11 @@ function PlayPageClient() {
       };
 
       let latest: SearchResult[] = [];
+      let finishLookup!: () => void;
+      const complete = new Promise<void>(resolve => { finishLookup = resolve; });
       const sources = await collectPlaySources({
         signal, optimize,
+        onComplete: finishLookup,
         mergeDetail: mergeMedia,
         exact: explicit && !optimize ? requested : undefined,
         direct: explicit ? loadDetail() : Promise.resolve(null),
@@ -1779,11 +1644,23 @@ function PlayPageClient() {
         setShowAlternatives(true);
         throw new Error('原播放源不可用，请选择其他播放源');
       }
-      if (optimize && sources.length > 1) {
+      let preferredIndex: number | undefined;
+      if (optimize) {
         setLoadingStage('preferring');
-        setLoadingMessage('正在优选最佳播放源...');
-        selected = await preferBestSource(sources, signal, () => latest);
+        setLoadingMessage('正在验证片源和画质…');
+        let best = await preferBestSource(sources, signal, () => latest);
+        // A fast 404 may have won the race against slower catalogue responses.
+        if (!best && !signal.aborted) {
+          await complete;
+          if (signal.aborted) return;
+          best = await preferBestSource(latest, signal, () => latest);
+        }
         if (signal.aborted) return;
+        if (!best) {
+          throw new Error('已检测的播放地址均不可用，请重新检测或返回搜索');
+        }
+        selected = best.source;
+        preferredIndex = best.index;
       }
 
       // Resolve history against the final source only, after validating its episodes.
@@ -1796,7 +1673,9 @@ function PlayPageClient() {
         index: versionIndex(selected, record.index, record.movie_version), play_time: record.play_time,
       });
       if (skip) setSkipConfig(skip);
-      selectSource(selected, index, time);
+      const savedFailed = checks.read(selected.episodes[index])?.status === 'invalid';
+      const usePreferred = selected.isMovieVersionList && preferredIndex !== undefined && (!record || savedFailed);
+      selectSource(selected, usePreferred ? preferredIndex! : index, time);
     };
 
     void init().catch(err => {
@@ -1806,6 +1685,36 @@ function PlayPageClient() {
     });
     return () => controller.abort();
   }, []);
+
+  const streamIndex = detail?.isMovieVersionList ? 0 : currentEpisodeIndex;
+  useEffect(() => {
+    if (!optimizationEnabled || loading || !videoUrl || playbackError) return;
+    const controller = new AbortController();
+    const urls = urlsFor(availableSources, streamIndex);
+    setPrecomputedVideoInfo(measurements(urls));
+    const pending = urls.filter(url => !failedUrls.has(url) && !checks.read(url));
+    void checks.scan(pending.slice(0, 12), controller.signal, (url, info) => {
+      if (url === videoUrl && info.status === 'invalid' && sessionRef.current?.canSave()) {
+        checks.drop(url);
+        return;
+      }
+      setPrecomputedVideoInfo(prev => new Map(prev).set(url, info));
+    }, 2);
+    return () => controller.abort();
+  }, [availableSources, videoUrl, streamIndex, loading, optimizationEnabled, playbackError, failedUrls, retry]);
+
+  // A late response can still rescue a failed first choice. Never retry the
+  // failed URL through another provider or carry a failure into a different episode.
+  useEffect(() => {
+    if (!playbackError || !detail || !failedUrls.has(videoUrl)) return;
+    const info = optimizationEnabled ? measurements(urlsFor(availableSources, streamIndex)) : new Map();
+    const next = rankStreams(availableSources, info, currentEpisodeIndex, detail, failedUrls)[0];
+    if (!next) return;
+    setAutoNotice('已自动换至 ' + next.source.source_name);
+    setVideoLoadingStage('sourceChanging');
+    resumePlayRef.current = true;
+    selectSource(next.source, next.index, resumeTimeRef.current || lastPosition.current);
+  }, [playbackError, detail, availableSources, failedUrls, videoUrl, currentEpisodeIndex, streamIndex, optimizationEnabled]);
 
   const handleSourceChange = (source: string, id: string, versionIndex?: number) => {
     const target = availableSources.find(item => item.source === source && item.id === id);
@@ -1823,6 +1732,7 @@ function PlayPageClient() {
       ? currentTime : 0;
     // Never delete the old provider's record or skip settings during a switch.
     void saveCurrentPlayProgress();
+    setAutoNotice('');
     setVideoLoadingStage('sourceChanging');
     selectSource(target, index, time);
   };
@@ -1837,6 +1747,10 @@ function PlayPageClient() {
     if (!detailRef.current?.episodes[index] || index === currentEpisodeIndexRef.current) return;
     void saveCurrentPlayProgress();
     sessionRef.current?.stop();
+    setAutoNotice('');
+    setFailedUrls(new Set());
+    setPlaybackError('');
+    lastPosition.current = 0;
     resumeTimeRef.current = null;
     lastDanmakuDataRef.current = null;
     setVideoLoadingStage('initing');
@@ -2130,6 +2044,9 @@ function PlayPageClient() {
       if (player?.currentTime > 0 && Number.isFinite(player.currentTime)) {
         resumeTimeRef.current = player.currentTime;
       }
+      if (!resumeTimeRef.current) resumeTimeRef.current = lastPosition.current;
+      checks.drop(videoUrl);
+      setFailedUrls(prev => new Set(prev).add(videoUrl));
       setIsVideoLoading(false);
       setPlaybackError(reason);
       setIsEpisodeSelectorCollapsed(false);
@@ -2138,6 +2055,15 @@ function PlayPageClient() {
       if (player?.video) player.video.hls = undefined;
     });
     sessionRef.current = session;
+    const progress = watchProgress();
+    const watchdog = window.setInterval(() => {
+      const video = artPlayerRef.current?.video as HTMLVideoElement | undefined;
+      if (!video || !session.canSave()) return;
+      if (progress.sample(performance.now(), video.currentTime, !video.paused && !video.ended && !video.seeking)) {
+        session.fail('播放长时间中断');
+      }
+    }, 1000);
+    const stopSession = () => { window.clearInterval(watchdog); session.stop(); };
 
     // 检测是否为WebKit浏览器
     const isWebkit =
@@ -2148,7 +2074,7 @@ function PlayPageClient() {
     // one-shot callbacks on failed loads. Use a single guarded canplay handler.
     if (!isWebkit && artPlayerRef.current) {
       const player = artPlayerRef.current;
-      resumePlayRef.current = player.video.ended || !player.paused || player.video.readyState < 2;
+      resumePlayRef.current = resumePlayRef.current || player.video.ended || !player.paused || player.video.readyState < 2;
       try {
         player.pause();
         player.video.hls?.destroy();
@@ -2161,7 +2087,7 @@ function PlayPageClient() {
       } catch {
         session.fail('切换播放源失败');
       }
-      return session.stop;
+      return stopSession;
     }
 
     // WebKit浏览器或首次创建：销毁之前的播放器实例并创建新的
@@ -2807,6 +2733,7 @@ function PlayPageClient() {
 
       artPlayerRef.current.on('video:timeupdate', () => {
         if (instance !== artPlayerRef.current || !sessionRef.current?.canSave()) return;
+        if (instance.currentTime > 0 && Number.isFinite(instance.currentTime)) lastPosition.current = instance.currentTime;
         const now = Date.now();
         let interval = 5000;
         if (process.env.NEXT_PUBLIC_STORAGE_TYPE === 'd1') {
@@ -2837,7 +2764,7 @@ function PlayPageClient() {
       console.error('创建播放器失败:', err);
       session.fail('播放器初始化失败');
     }
-    return session.stop;
+    return stopSession;
   }, [Artplayer, Hls, artplayerPluginDanmuku, sourceKey, videoUrl, loading, blockAdEnabled, retry]);
 
   // Release HLS and the danmaku worker when leaving the play page.
@@ -3190,6 +3117,7 @@ function PlayPageClient() {
                 自动弹幕 {autoOn ? '开' : '关'}
               </button>
               <span role="status" className="text-gray-600 dark:text-gray-300">{autoStatus}</span>
+              {autoNotice && <span role="status" className="text-green-600 dark:text-green-400">{autoNotice}</span>}
               {alternative && <button type="button" className="text-green-700 dark:text-green-400 hover:underline"
                 onClick={() => handleSourceChange(alternative.source, alternative.id)}>
                 换到{alternative.source_name}（约 {Math.round((alternative.durationSeconds || 0) / 60)} 分钟）
@@ -3273,7 +3201,12 @@ function PlayPageClient() {
                     <div role="alert" className="absolute inset-0 z-[500] flex flex-col items-center justify-center gap-4 rounded-xl bg-black/85 px-6 text-center text-white">
                       <p>{playbackError}，可重试或在换源列表中选择其他片源。</p>
                       <button type="button" className="rounded-lg bg-green-700 px-5 py-2 hover:bg-green-600"
-                        onClick={() => setRetry(n => n + 1)}>重新加载视频</button>
+                        onClick={() => {
+                          setFailedUrls(new Set());
+                          setPlaybackError('');
+                          setAutoNotice('');
+                          setRetry(n => n + 1);
+                        }}>重新加载视频</button>
                     </div>
                   )}
                   {isVideoLoading && (
@@ -3335,7 +3268,8 @@ function PlayPageClient() {
                   videoTitle={searchTitle || videoTitle}
                   availableSources={availableSources}
                   sourceSearchLoading={sourceSearchLoading}
-                  precomputedVideoInfo={precomputedVideoInfo}
+                  precomputedVideoInfo={optimizationEnabled ? precomputedVideoInfo : undefined}
+                  failedUrls={failedUrls}
                 />
               </div>
             </div>

@@ -143,86 +143,198 @@ export function cleanHtmlTags(text: string): string {
     .trim(); // 去掉首尾空格
 }
 
-/**
- * 从m3u8地址获取视频质量等级和网络信息
- * @param m3u8Url m3u8播放列表的URL
- * @returns Promise<{quality: string, loadSpeed: string, pingTime: number}> 视频质量等级和网络信息
- */
-export async function getVideoResolutionFromM3u8(
-  m3u8Url: string, signal?: AbortSignal, onDuration?: (seconds: number) => void
-): Promise<{
+export interface StreamInfo {
+  status: 'ok' | 'invalid' | 'unknown';
   quality: string;
   loadSpeed: string;
   pingTime: number;
-}> {
-  signal?.throwIfAborted();
+  bitrateMbps?: number;
+  duration?: number;
+  width?: number;
+  speedMbps?: number;
+}
+
+function transferSample(info: StreamInfo, bytes: number, elapsedMs: number) {
+  if (!(bytes > 0 && elapsedMs > 0 && Number.isFinite(elapsedMs))) return;
+  info.speedMbps = bytes * 8 / elapsedMs / 1000;
+  const kbps = bytes * 1000 / elapsedMs / 1024;
+  info.loadSpeed = kbps >= 1024 ? `${(kbps / 1024).toFixed(1)} MB/s` : `${kbps.toFixed(1)} KB/s`;
+}
+
+// A short ranged GET supplies the *total* MP4 length via Content-Range.
+// Servers may ignore Range. Never read an unbounded response into memory.
+async function sampleFile(
+  url: string, signal: AbortSignal, info: StreamInfo, missing: () => void
+) {
+  const start = performance.now();
+  const response = await fetch(url, { headers: { Range: 'bytes=0-65535' }, credentials: 'omit', signal });
+  if (signal.aborted) return;
+  info.pingTime = Math.max(1, Math.round(performance.now() - start));
+  if (response.status === 404 || response.status === 410) {
+    missing();
+    return;
+  }
+  const range = response.headers.get('content-range')?.match(/^bytes 0-(\d+)\/(\d+)$/i);
+  const length = response.status === 206 ? Number(range?.[2])
+    : response.status === 200 ? Number(response.headers.get('content-length')) : 0;
+  if (response.status !== 206 || !range || Number(range[1]) > 65535 || !response.body) {
+    void response.body?.cancel().catch(() => {});
+  } else {
+    const reader = response.body.getReader();
+    let bytes = 0;
+    try {
+      while (bytes < 65536 && !signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+      }
+      if (!signal.aborted && bytes === Number(range[1]) + 1) transferSample(info, bytes, performance.now() - start);
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
+  }
+  return Number.isSafeInteger(length) && length > 0 ? length : undefined;
+}
+
+// File size and segment duration estimate media bitrate. Transfer speed is
+// independent. Metadata or a successful HTTP response alone is never a pass.
+export async function probeStream(
+  url: string, signal: AbortSignal, onDuration?: (seconds: number) => void
+): Promise<StreamInfo> {
+  signal.throwIfAborted();
+  const info: StreamInfo = { status: 'unknown', quality: '未知', loadSpeed: '未知', pingTime: 0 };
+  if (!/^https?:\/\//i.test(url)) return { ...info, status: 'invalid' };
+
   return new Promise((resolve, reject) => {
     const video = document.createElement('video');
     video.muted = true;
-    video.preload = 'metadata';
-    const hls = new Hls({ maxBufferLength: 1, maxMaxBufferLength: 1 });
+    video.preload = 'auto';
+    const controller = new AbortController();
     const start = performance.now();
-    let pingTime = 0;
-    let speed = '';
-    let metadata = false;
+    let hls: Hls | undefined;
+    let fileLength: number | undefined;
     let finished = false;
-    const timeout = setTimeout(() => finish(new Error('视频测速超时')), 4000);
-    const cancel = () => finish(signal?.reason || new Error('测速取消'));
+    let fileStatus: StreamInfo['status'] | undefined;
+    let sizeReady = false;
+    let missing = false;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const timeout = setTimeout(() => finish(fileStatus ?? 'unknown'), 4000);
+    const cancel = () => finish('unknown');
 
-    function finish(error?: unknown) {
-      if (finished || (!error && (!metadata || !speed))) return;
-      finished = true;
-      const width = video.videoWidth;
-      clearTimeout(timeout);
-      signal?.removeEventListener('abort', cancel);
+    function releaseVideo() {
       video.onerror = null;
-      video.onloadedmetadata = null;
-      hls.destroy();
+      video.onloadeddata = null;
+      hls?.destroy();
+      video.removeAttribute?.('src');
+      video.load?.();
       video.remove();
-      if (error) {
-        reject(error);
+    }
+
+    function finish(status: StreamInfo['status']) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      clearTimeout(grace);
+      signal.removeEventListener('abort', cancel);
+      controller.abort();
+      if (!fileStatus) releaseVideo();
+      if (fileLength && info.duration) info.bitrateMbps = fileLength * 8 / info.duration / 1e6;
+      if (signal.aborted) reject(signal.reason);
+      else resolve({ ...info, status });
+    }
+
+    // The media decoder and range request race. A decoded frame wins even
+    // when a server rejects the extra range request. Stop buffering immediately.
+    function settleFile(status?: StreamInfo['status']) {
+      if (finished) return;
+      if (status && !fileStatus) {
+        fileStatus = status;
+        releaseVideo();
+      }
+      const outcome = fileStatus === 'ok' ? 'ok' : missing ? 'invalid' : fileStatus;
+      if (!outcome) return;
+      if (fileStatus && sizeReady) finish(outcome);
+      else grace ??= setTimeout(() => finish(outcome), 220);
+    }
+
+    signal.addEventListener('abort', cancel, { once: true });
+    video.onerror = () => {
+      const status = video.error?.code === 3 ? 'invalid' : 'unknown';
+      if (hls) finish(status);
+      else settleFile(status);
+    };
+    video.onloadeddata = () => {
+      if (finished || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+      const width = video.videoWidth;
+      info.width = width;
+      info.quality = width >= 3840 ? '4K' : width >= 2560 ? '2K' :
+        width >= 1920 ? '1080p' : width >= 1280 ? '720p' :
+        width >= 854 ? '480p' : 'SD';
+      if (!hls && Number.isFinite(video.duration) && video.duration > 0) {
+        info.duration = video.duration;
+      }
+      if (hls) finish('ok');
+      else settleFile('ok');
+    };
+    try {
+      if (!/\.m3u8(?:[?#]|$)/i.test(url)) {
+        void sampleFile(url, controller.signal, info, () => { missing = true; }).then(size => {
+          fileLength = size;
+        }).catch(() => { /* Servers may block Range and cross-origin reads. */ }).finally(() => {
+          sizeReady = true;
+          settleFile();
+        });
+        video.src = url;
         return;
       }
-      const quality = width >= 3840 ? '4K' : width >= 2560 ? '2K' :
-        width >= 1920 ? '1080p' : width >= 1280 ? '720p' :
-        width >= 854 ? '480p' : width ? 'SD' : '未知';
-      resolve({ quality, loadSpeed: speed, pingTime });
-    }
-
-    signal?.addEventListener('abort', cancel, { once: true });
-    video.onerror = () => finish(new Error('无法读取视频信息'));
-    video.onloadedmetadata = () => {
-      metadata = true;
-      finish();
-    };
-    // Measure the manifest request already made by HLS. A separate HEAD may
-    // hang, be rejected, or outlive the view that initiated the probe.
-    hls.on(Hls.Events.MANIFEST_LOADED, () => {
-      pingTime = Math.max(1, Math.round(performance.now() - start));
-    });
-    // A VOD playlist may arrive even when the first fragment misses the
-    // speed-test deadline. Live playlist lengths are only a sliding window.
-    hls.on(Hls.Events.LEVEL_LOADED, (_event, { details }) => {
-      if (finished || details.live !== false) return;
-      const seconds = Math.round(details.totalduration);
-      if (Number.isFinite(seconds) && seconds > 0) onDuration?.(seconds);
-    });
-    hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
-      if (speed) return;
-      const { start, end } = data.frag.stats.loading;
-      const kb = data.payload.byteLength / 1024;
-      const kbps = kb * 1000 / Math.max(1, end - start);
-      speed = kbps >= 1024 ? `${(kbps / 1024).toFixed(1)} MB/s` : `${kbps.toFixed(1)} KB/s`;
-      finish();
-    });
-    hls.on(Hls.Events.ERROR, (_event, data) => {
-      if (data.fatal) finish(new Error(`HLS 加载失败 ${data.type}`));
-    });
-    try {
-      hls.loadSource(m3u8Url);
+      const noRetry = { default: {
+        maxTimeToFirstByteMs: 4000, maxLoadTimeMs: 4000, timeoutRetry: null, errorRetry: null,
+      } };
+      hls = new Hls({
+        maxBufferLength: 1, maxMaxBufferLength: 1,
+        manifestLoadPolicy: noRetry, playlistLoadPolicy: noRetry, fragLoadPolicy: noRetry, keyLoadPolicy: noRetry,
+      });
+      hls.on(Hls.Events.MANIFEST_LOADED, () => {
+        info.pingTime = Math.max(1, Math.round(performance.now() - start));
+      });
+      hls.on(Hls.Events.LEVEL_LOADED, (_event, { details }) => {
+        if (finished || details.live !== false) return;
+        const seconds = Math.round(details.totalduration);
+        if (Number.isFinite(seconds) && seconds > 0) {
+          info.duration = seconds;
+          onDuration?.(seconds);
+        }
+      });
+      hls.on(Hls.Events.FRAG_LOADED, (_event, { frag, part, payload }) => {
+        if (finished || info.bitrateMbps || frag.sn === 'initSegment' || frag.type !== 'main') return;
+        const sample = part || frag;
+        const { start, end } = sample.stats.loading;
+        transferSample(info, payload.byteLength, end - start);
+        if (payload.byteLength && Number.isFinite(sample.duration) && sample.duration > 0) {
+          info.bitrateMbps = payload.byteLength * 8 / sample.duration / 1e6;
+        }
+      });
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        const code = data.response?.code ?? data.networkDetails?.status;
+        if (!data.fatal && !(data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR &&
+          (code === 404 || code === 410))) return;
+        const invalid = code === 404 || code === 410 ||
+          [Hls.ErrorDetails.MANIFEST_PARSING_ERROR, Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR,
+            Hls.ErrorDetails.LEVEL_EMPTY_ERROR, Hls.ErrorDetails.FRAG_PARSING_ERROR].includes(data.details);
+        finish(invalid ? 'invalid' : 'unknown');
+      });
+      hls.loadSource(url);
       hls.attachMedia(video);
-    } catch (error) {
-      finish(error);
+    } catch {
+      finish('unknown');
     }
   });
+}
+
+export async function getVideoResolutionFromM3u8(
+  m3u8Url: string, signal?: AbortSignal, onDuration?: (seconds: number) => void
+) {
+  const info = await probeStream(m3u8Url, signal || new AbortController().signal, onDuration);
+  if (info.status !== 'ok') throw new Error(info.status === 'invalid' ? '视频地址失效' : '视频测速未完成');
+  return info;
 }

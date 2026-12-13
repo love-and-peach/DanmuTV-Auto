@@ -7,6 +7,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { doubanSubjectId } from '@/lib/catalog';
 import { mediaKind } from '@/lib/search-ranking';
+import { checks, measurements, qualityLabel, urlsFor } from '@/lib/stream-checks';
+import { rankStreams } from '@/lib/stream-ranking';
 import { settlePoster, startPoster, watchPoster } from '@/lib/catalog-poster';
 import {
   deleteFavorite,
@@ -67,6 +69,7 @@ interface VideoCardProps {
   onDelete?: () => void;
   rate?: string;
   items?: SearchResult[];
+  searchItem?: SearchResult;
   mediaSummary?: string;
   type?: string;
 }
@@ -87,6 +90,7 @@ export default function VideoCard({
   onDelete,
   rate,
   items,
+  searchItem,
   mediaSummary,
   type = '',
 }: VideoCardProps) {
@@ -94,6 +98,33 @@ export default function VideoCard({
   const [favorited, setFavorited] = useState(false);
 
   const isAggregate = from === 'search' && !!items?.length;
+  const [hover, setHover] = useState(false);
+  const [checkText, setCheckText] = useState('');
+  useEffect(() => {
+    if (!hover || from !== 'search' || localStorage.getItem('enableOptimization') === 'false') return;
+    const candidates = items || (searchItem ? [searchItem] : []);
+    const urls = urlsFor(candidates, 0);
+    if (!urls.length) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(async () => {
+      setCheckText('正在验证片源…');
+      const show = (finished: boolean) => {
+        if (signal.aborted) return;
+        const info = measurements(urls);
+        const best = rankStreams(candidates, info, 0)[0];
+        const match = best && info.get(best.url);
+        if (match?.status === 'ok') {
+          setCheckText('已验证 · ' + qualityLabel(match));
+        } else if (finished) {
+          setCheckText(!best ? '当前片源不可用' : '暂未确认可播线路');
+        }
+      };
+      await checks.scan(urls.slice(0, 3), signal, () => show(false));
+      show(true);
+    }, 350);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [hover, from, items, searchItem]);
 
   const aggregateData = useMemo(() => {
     if (!isAggregate || !items) return null;
@@ -301,10 +332,18 @@ export default function VideoCard({
     <div
       className='group relative w-full rounded-lg bg-transparent cursor-pointer transition-all duration-300 ease-in-out hover:scale-[1.05] hover:z-[500]'
       onClick={handleClick}
+      onMouseEnter={() => { if (from === 'search') setHover(true); }}
+      onMouseLeave={() => { setHover(false); setCheckText(''); }}
     >
       {/* 海报容器 */}
       <div className='relative aspect-[2/3] overflow-hidden rounded-lg'>
         <CardPoster key={primaryPoster} src={primaryPoster} title={actualTitle} />
+        {checkText && (
+          <span data-stream-check role="status"
+            className="absolute inset-x-0 bottom-0 z-10 bg-black/85 px-2 py-2 text-center text-xs font-medium text-white pointer-events-none">
+            {checkText}
+          </span>
+        )}
 
         {/* 悬浮遮罩 */}
         <div className='absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent opacity-0 transition-opacity duration-300 ease-in-out group-hover:opacity-100' />
@@ -401,7 +440,7 @@ export default function VideoCard({
           <span className='flex items-center justify-center gap-2 text-xs text-gray-500 dark:text-gray-400 mt-1'>
             {searchYear && <span className='shrink-0'>{searchYear}</span>}
             {aggregateData ? (
-              <span>· {aggregateData.sourceCount} 个片源</span>
+              <span>· {aggregateData.sourceCount} 个候选源</span>
             ) : source_name && (
               <span className='truncate border rounded px-2 py-0.5 border-gray-500/60 dark:border-gray-400/60 transition-all duration-300 ease-in-out group-hover:border-green-500/60 group-hover:text-green-600 dark:group-hover:text-green-400'>
                 {source_name}

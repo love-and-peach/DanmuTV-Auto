@@ -11,16 +11,9 @@ import React, {
 
 import { SearchResult } from '@/lib/types';
 import { episodeLabel, formatMedia } from '@/lib/media-language';
-import { createProbeQueue, probeUrl } from '@/lib/play-sources';
-import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
-
-// 定义视频信息类型
-interface VideoInfo {
-  quality: string;
-  loadSpeed: string;
-  pingTime: number;
-  hasError?: boolean; // 添加错误状态标识
-}
+import { processImageUrl, type StreamInfo } from '@/lib/utils';
+import { qualityLabel } from '@/lib/stream-checks';
+import { rankStreams } from '@/lib/stream-ranking';
 
 interface EpisodeSelectorProps {
   /** 总集数 */
@@ -42,7 +35,8 @@ interface EpisodeSelectorProps {
   sourceSearchLoading?: boolean;
   sourceSearchError?: string | null;
   /** 预计算的测速结果，避免重复测速 */
-  precomputedVideoInfo?: Map<string, VideoInfo>;
+  precomputedVideoInfo?: ReadonlyMap<string, StreamInfo>;
+  failedUrls?: ReadonlySet<string>;
 }
 
 /**
@@ -62,15 +56,11 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   sourceSearchLoading = false,
   sourceSearchError = null,
   precomputedVideoInfo,
+  failedUrls,
 }) => {
   const router = useRouter();
   const pageCount = Math.ceil(totalEpisodes / episodesPerPage);
 
-  // 存储每个源的视频信息
-  const [videoInfoMap, setVideoInfoMap] = useState<Map<string, VideoInfo>>(
-    new Map()
-  );
-  const probes = useRef<ReturnType<typeof createProbeQueue> | null>(null);
 
   // 主要的 tab 状态：'episodes' 或 'sources'
   // 当只有一集时默认展示 "换源"，并隐藏 "选集" 标签
@@ -94,48 +84,23 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   }, [currentPage, descending, pageCount]);
 
 
-  // 读取本地“优选和测速”开关，默认开启
-  const [optimizationEnabled] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('enableOptimization');
-      if (saved !== null) {
-        try {
-          return JSON.parse(saved);
-        } catch {
-          /* ignore */
-        }
-      }
+  // Keep version buttons together. Each row's default action uses its best surviving URL.
+  const rows = useMemo(() => {
+    const current = availableSources.find(s => s.source === currentSource && s.id === currentId);
+    const index = current?.isMovieVersionList ? 0 : value - 1;
+    const choices = precomputedVideoInfo
+      ? rankStreams(availableSources, precomputedVideoInfo, index, null, failedUrls)
+      : availableSources.flatMap(source => (source.isMovieVersionList
+          ? source.episodes.map((url, i) => ({ source, index: i, url }))
+          : [{ source, index, url: source.episodes[index] }]).filter(row => row.url && !failedUrls?.has(row.url)));
+    const groups = new Map<SearchResult, number[]>();
+    for (const row of choices) {
+      const group = groups.get(row.source) || [];
+      group.push(row.index);
+      groups.set(row.source, group);
     }
-    return true;
-  });
-
-  // Keep one queue across arriving search batches. Unmeasured sources are
-  // still selectable, and leaving the tab cancels active HLS probes.
-  useEffect(() => {
-    if (!optimizationEnabled || activeTab !== 'sources') return;
-    const queue = createProbeQueue(async (url, signal) => {
-      try {
-        const info = await getVideoResolutionFromM3u8(url, signal);
-        if (!signal.aborted) setVideoInfoMap(prev => new Map(prev).set(url, info));
-      } catch {
-        if (!signal.aborted) setVideoInfoMap(prev => new Map(prev).set(url, {
-          quality: '未知', loadSpeed: '未知', pingTime: 0, hasError: true,
-        }));
-      }
-    });
-    probes.current = queue;
-    return () => {
-      queue.stop();
-      probes.current = null;
-    };
-  }, [activeTab, optimizationEnabled]);
-
-  useEffect(() => {
-    const pending = availableSources.map(probeUrl).filter(url =>
-      url && !precomputedVideoInfo?.has(url) && !videoInfoMap.has(url)
-    );
-    probes.current?.add(pending);
-  }, [activeTab, availableSources, optimizationEnabled, precomputedVideoInfo, videoInfoMap]);
+    return Array.from(groups, ([source, versions]) => ({ source, versions }));
+  }, [availableSources, currentSource, currentId, precomputedVideoInfo, value, failedUrls]);
 
   // 升序分页标签
   const categoriesAsc = useMemo(() => {
@@ -366,7 +331,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
 
           {!sourceSearchLoading &&
             !sourceSearchError &&
-            availableSources.length === 0 && (
+            rows.length === 0 && (
               <div className='flex items-center justify-center py-8'>
                 <div className='text-center'>
                   <div className='text-gray-400 text-2xl mb-2'>📺</div>
@@ -379,29 +344,17 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
 
           {!sourceSearchLoading &&
             !sourceSearchError &&
-            availableSources.length > 0 && (
+            rows.length > 0 && (
               <div className='flex-1 overflow-y-auto space-y-2 pb-20'>
-                {availableSources.slice()
-                  .sort((a, b) => {
-                    const aIsCurrent =
-                      a.source?.toString() === currentSource?.toString() &&
-                      a.id?.toString() === currentId?.toString();
-                    const bIsCurrent =
-                      b.source?.toString() === currentSource?.toString() &&
-                      b.id?.toString() === currentId?.toString();
-                    if (aIsCurrent && !bIsCurrent) return -1;
-                    if (!aIsCurrent && bIsCurrent) return 1;
-                    return 0;
-                  })
-                  .map((source, index) => {
-                    const isCurrentSource =
-                      source.source?.toString() === currentSource?.toString() &&
-                      source.id?.toString() === currentId?.toString();
+                {rows.map(({ source, versions }, index) => {
+                    const isCurrentSource = source.source === currentSource && source.id === currentId;
+                    const version = isCurrentSource && versions.includes(value - 1) ? value - 1 : versions[0];
+                    const info = precomputedVideoInfo?.get(source.episodes[version]);
                     return (
                       <div
                         key={`${source.source}-${source.id}`}
                         onClick={() =>
-                          !isCurrentSource && handleSourceClick(source)
+                          (!isCurrentSource || !versions.includes(value - 1)) && handleSourceClick(source, version)
                         }
                         className={`flex items-start gap-3 px-2 py-3 rounded-lg transition-all select-none duration-200 relative
                       ${
@@ -441,43 +394,9 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                                 </div>
                               )}
                             </div>
-                            {(() => {
-                              const url = probeUrl(source);
-                              const videoInfo = precomputedVideoInfo?.get(url) || videoInfoMap.get(url);
-
-                              if (videoInfo && videoInfo.quality !== '未知') {
-                                if (videoInfo.hasError) {
-                                  return (
-                                    <div className='bg-gray-500/10 dark:bg-gray-400/20 text-red-600 dark:text-red-400 px-1.5 py-0 rounded text-xs flex-shrink-0 min-w-[50px] text-center'>
-                                      检测失败
-                                    </div>
-                                  );
-                                } else {
-                                  // 根据分辨率设置不同颜色：2K、4K为紫色，1080p、720p为绿色，其他为黄色
-                                  const isUltraHigh = ['4K', '2K'].includes(
-                                    videoInfo.quality
-                                  );
-                                  const isHigh = ['1080p', '720p'].includes(
-                                    videoInfo.quality
-                                  );
-                                  const textColorClasses = isUltraHigh
-                                    ? 'text-purple-600 dark:text-purple-400'
-                                    : isHigh
-                                    ? 'text-green-600 dark:text-green-400'
-                                    : 'text-yellow-600 dark:text-yellow-400';
-
-                                  return (
-                                    <div
-                                      className={`bg-gray-500/10 dark:bg-gray-400/20 ${textColorClasses} px-1.5 py-0 rounded text-xs flex-shrink-0 min-w-[50px] text-center`}
-                                    >
-                                      {videoInfo.quality}
-                                    </div>
-                                  );
-                                }
-                              }
-
-                              return null;
-                            })()}
+                            {info?.status === 'ok' && (
+                              <span className="shrink-0 text-xs text-green-600 dark:text-green-400">{info.quality}</span>
+                            )}
                           </div>
 
                           {/* 源名称和集数信息 - 垂直居中 */}
@@ -494,8 +413,9 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
 
                           {source.isMovieVersionList ? (
                             <div className="mt-2 flex flex-wrap gap-1">
-                              {source.episodes.map((url, version) => {
-                                const selected = isCurrentSource && url === playingUrl;
+                              {versions.map(version => {
+                                const selected = isCurrentSource && source.episodes[version] === playingUrl;
+                                const measured = precomputedVideoInfo?.get(source.episodes[version]);
                                 return (
                                   <button key={version} type="button" aria-pressed={selected}
                                     title={episodeLabel(source, version) || `版本 ${version + 1}`}
@@ -508,6 +428,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                                       if (!selected) handleSourceClick(source, version);
                                     }}>
                                     {formatMedia(source, version)}
+                                    {measured?.status === 'ok' && <span className="block">{qualityLabel(measured)}</span>}
                                   </button>
                                 );
                               })}
@@ -517,33 +438,12 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                               {formatMedia(source, value <= source.episodes.length ? value - 1 : 0)}
                             </span>
                           )}
-                          {/* 网络信息 - 底部 */}
-                          <div className='flex items-end h-6'>
-                            {(() => {
-                              const url = probeUrl(source);
-                              const videoInfo = precomputedVideoInfo?.get(url) || videoInfoMap.get(url);
-                              if (videoInfo) {
-                                if (!videoInfo.hasError) {
-                                  return (
-                                    <div className='flex items-end gap-3 text-xs'>
-                                      <div className='text-green-600 dark:text-green-400 font-medium text-xs'>
-                                        {videoInfo.loadSpeed}
-                                      </div>
-                                      <div className='text-orange-600 dark:text-orange-400 font-medium text-xs'>
-                                        {videoInfo.pingTime}ms
-                                      </div>
-                                    </div>
-                                  );
-                                } else {
-                                  return (
-                                    <div className='text-red-500/90 dark:text-red-400 font-medium text-xs'>
-                                      无测速数据
-                                    </div>
-                                  ); // 占位div
-                                }
-                              }
-                            })()}
-                          </div>
+                          {precomputedVideoInfo && (
+                            <div className="mt-1 text-xs leading-5 text-gray-600 dark:text-gray-300">
+                              {qualityLabel(info)}
+                              {info?.status === 'ok' && info.loadSpeed !== '未知' && ' · 下载 ' + info.loadSpeed}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );

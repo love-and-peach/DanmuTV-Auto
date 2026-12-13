@@ -15,7 +15,7 @@ export function mergePlaySources(results: SearchResult[], direct: SearchResult |
 // Publish the first usable snapshot and the final list independently. A missing
 // explicit source must be confirmed by both requests before offering alternatives.
 export function collectPlaySources({
-  signal, search, direct, exact, optimize, onSources, mergeDetail,
+  signal, search, direct, exact, optimize, onSources, mergeDetail, onComplete,
 }: {
   signal: AbortSignal;
   search: (report: Report) => Promise<SearchResult[]>;
@@ -24,6 +24,7 @@ export function collectPlaySources({
   optimize: boolean;
   onSources: Report;
   mergeDetail?: MergeDetail;
+  onComplete?: () => void;
 }) {
   return new Promise<SearchResult[]>(resolve => {
     let results: SearchResult[] = [];
@@ -68,6 +69,7 @@ export function collectPlaySources({
     void Promise.allSettled([hit, list]).then(() => {
       signal.removeEventListener('abort', cancel);
       publish(true);
+      onComplete?.();
     });
   });
 }
