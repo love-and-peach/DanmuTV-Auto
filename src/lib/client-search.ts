@@ -93,6 +93,24 @@ function parsePlaylist(playUrl: unknown) {
   return fallback;
 }
 
+// A missing episode must not move the next episode into its history slot.
+// Only expand unambiguous series labels. Dates, resolutions and specials keep provider order.
+function alignEpisodes(entries: ReturnType<typeof parsePlaylist>, category: string) {
+  if (!entries.length || /电影|片$|综艺/.test(category)) return entries;
+  const numbered = /剧$|剧集|连续剧|动漫|番剧/.test(category);
+  const numbers = entries.map(({ label }) => {
+    const value = label.normalize('NFKC').trim();
+    const match = value.match(/^(?:第\s*(\d{1,4})\s*[集话]|EP\s*(\d{1,4})\b)/i);
+    if (match) return Number(match[1] || match[2]);
+    return numbered && /^\d{1,3}$/.test(value) ? Number(value) : 0;
+  });
+  if (numbers.some(n => !n || n > 3000) || new Set(numbers).size !== numbers.length) return entries;
+  const last = numbers.reduce((max, n) => Math.max(max, n), 0);
+  const aligned = Array.from({ length: last }, (_, i) => ({ label: '第' + (i + 1) + '集', url: '' }));
+  entries.forEach((entry, i) => { aligned[numbers[i] - 1] = entry; });
+  return aligned;
+}
+
 export function parseEpisodes(playUrl: unknown): string[] {
   return parsePlaylist(playUrl).map(item => item.url);
 }
@@ -201,7 +219,7 @@ export function toSearchResult(
   const row = item as Record<string, unknown>;
   const id = typeof row.vod_id === 'number' ? String(row.vod_id) : field(row.vod_id);
   const title = field(row.vod_name);
-  const entries = parsePlaylist(row.vod_play_url);
+  const entries = alignEpisodes(parsePlaylist(row.vod_play_url), field(row.type_name) || field(row.vod_class));
   const episodes = entries.map(item => item.url);
   if (!id || !title || !episodes.length) return null;
   const doubanId = typeof row.vod_douban_id === 'number' ? row.vod_douban_id : Number(field(row.vod_douban_id));

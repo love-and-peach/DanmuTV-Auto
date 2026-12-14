@@ -2,8 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as ranking from '../src/lib/search-ranking.ts';
 import {
-  groupSearchResults, matchesWork, mediaKind, rankSearchResults,
+  groupSearchResults, matchesWork, mediaKind, rankSearchResults, sameCatalogTitle,
 } from '../src/lib/search-ranking.ts';
+
+test('续播等待同一季的慢来源，兼容空格、季号与年份后缀', () => {
+  assert.equal(sameCatalogTitle('长路 第二季', '2024', '长路第2季', '2024年'), true);
+  assert.equal(sameCatalogTitle('长路 第二季', '2024', '长路第2季', '2025年'), false);
+  assert.equal(sameCatalogTitle('长路 第二季', '2024', '长路第3季', '2024'), false);
+});
 
 function film(title, year, extra = {}) {
   return {

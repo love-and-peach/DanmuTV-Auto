@@ -46,3 +46,34 @@ test('暂停或正常前进不会误判，断流只触发一次并保留断流�
   assert.equal(tracker.sample(55000, 56, true), false);
   assert.equal(tracker.position(), 56);
 });
+
+test('持续拖动重置目标，停在同一跳转点 18 秒才触发一次恢复', () => {
+  const tracker = watchProgress();
+  assert.equal(tracker.sample(0, 55, true), false);
+  assert.equal(tracker.sample(1000, 600, true, true), false);
+  assert.equal(tracker.sample(15000, 360, true, true), false);
+  assert.equal(tracker.sample(32999, 360, true, true), false);
+  assert.equal(tracker.sample(33000, 360, true, true), true);
+  assert.equal(tracker.sample(52000, 360, true, true), false);
+  assert.equal(tracker.position(), 360);
+});
+
+test('进入和结束跳转各自重新计时，跳转完成后普通断流阈值恢复为 12 秒', () => {
+  const tracker = watchProgress();
+  assert.equal(tracker.sample(0, 180, true), false);
+  assert.equal(tracker.sample(11000, 180, true, true), false);
+  assert.equal(tracker.sample(28000, 180, true, false), false);
+  assert.equal(tracker.sample(39999, 180, true), false);
+  assert.equal(tracker.sample(40000, 180, true), true);
+});
+
+test('暂停期间拖动不触发换源，继续播放后从当前目标重新计时', () => {
+  const tracker = watchProgress();
+  assert.equal(tracker.sample(0, 25, true, true), false);
+  assert.equal(tracker.sample(18000, 25, false, true), false);
+  assert.equal(tracker.sample(50000, 88, false, true), false);
+  assert.equal(tracker.sample(100000, 88, true, true), false);
+  assert.equal(tracker.sample(117999, 88, true, true), false);
+  assert.equal(tracker.sample(118000, 88.5, true, false), false);
+  assert.equal(tracker.sample(130000, 89, true), false);
+});

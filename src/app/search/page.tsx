@@ -15,6 +15,7 @@ import {
 import { searchFromAllSources } from '@/lib/client-search';
 import { groupSearchResults, mediaKind, providerQuery, rankSearchResults } from '@/lib/search-ranking';
 import { summarizeMedia } from '@/lib/media-language';
+import { languageKey, languageOptions, readLanguage } from '@/lib/continue-watching';
 import { SearchResult } from '@/lib/types';
 import { yellowWords } from '@/lib/yellow';
 
@@ -34,6 +35,8 @@ function SearchPageClient() {
   const lookup = providerQuery(submittedQuery);
   const [searchQuery, setSearchQuery] = useState(submittedQuery);
   const [attempt, setAttempt] = useState(0);
+  const [language, setLanguage] = useState('auto');
+  useEffect(() => { setLanguage(readLanguage()); }, []);
   const [batch, setBatch] = useState<{
     query: string;
     attempt: number;
@@ -207,12 +210,25 @@ function SearchPageClient() {
           ) : submittedQuery ? (
             <section className='mb-12'>
               {/* 标题 + 聚合开关 */}
-              <div className='mb-8 flex items-center justify-between'>
-                <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+                <div className='mb-8 flex flex-wrap items-center gap-4'>
+                  <h2 className='mr-auto text-xl font-bold text-gray-800 dark:text-gray-200'>
                   搜索结果
                   {!current?.finished && <span className='ml-3 text-sm font-normal text-gray-400'>正在查询其他片源…</span>}
                 </h2>
-                {/* 聚合开关 */}
+                  {viewMode === 'agg' && (
+                    <label className="inline-flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300"
+                      title="按片源提供的标签优选，已有观看记录时沿用原配音。没有匹配时仍可播放其他版本。">
+                      选源偏好
+                      <select value={language} className="cursor-pointer rounded-lg border bg-white px-2 py-1.5 dark:border-gray-700 dark:bg-gray-900"
+                        onChange={event => {
+                          const value = event.target.value;
+                          try { localStorage.setItem(languageKey, value); setLanguage(value); } catch { /* 只读存储 */ }
+                        }}>
+                        {languageOptions.map(([id, text]) => <option key={id} value={id}>{text}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  {/* 聚合开关 */}
                 <label className='flex items-center gap-2 cursor-pointer select-none'>
                   <span className='text-sm text-gray-700 dark:text-gray-300'>
                     聚合

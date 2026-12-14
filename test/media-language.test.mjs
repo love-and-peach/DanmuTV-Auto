@@ -12,6 +12,17 @@ const sample = (changes = {}) => toSearchResult({
   ...changes,
 }, { key: 'demo', name: '示例' });
 
+test('分集链接缺失或倒序时保留原集号和语言标签，电影清晰度不识别为集数', () => {
+  const broken = sample({ type_name:'美剧', vod_play_url:
+    '第03集国语$' + dubbed + '#第02集$无#第01集中字$' + original });
+  assert.deepEqual(broken.episodes, [original, '', dubbed]);
+  assert.equal(broken.mediaLabels[2].audio, '国语');
+  assert.equal(broken.mediaLabels[0].subtitles, '中文');
+  const startsLate = sample({ type_name: '国产剧', vod_play_url: 'EP03$' + original });
+  assert.deepEqual(startsLate.episodes, ['', '', original]);
+  assert.deepEqual(sample({ vod_play_url: '1080$' + original }).episodes, [original]);
+});
+
 test('同组电影版本按播放地址保留各自音轨和字幕，忽略后续线路的相反顺序', () => {
   const item = sample();
   assert.deepEqual(item.episodes, [original, dubbed]);

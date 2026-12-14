@@ -41,6 +41,13 @@ function keyOf(value: string, year: string) {
   }
 }
 
+export function sameCatalogTitle(a: string, yearA: string, b: string, yearB: string) {
+  if (!a || !b || typeof a !== 'string' || typeof b !== 'string') return false;
+  const left = yearOf(yearA);
+  const right = yearOf(yearB);
+  return (!left || !right || left === right) && keyOf(a, left) === keyOf(b, right);
+}
+
 function names(item: SearchResult) {
   const year = yearOf(item.year);
   return [item.title, ...(item.alternateTitles || [])]

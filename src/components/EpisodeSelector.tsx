@@ -59,6 +59,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   failedUrls,
 }) => {
   const router = useRouter();
+  const activeSource = availableSources.find(s => s.source === currentSource && s.id === currentId);
   const pageCount = Math.ceil(totalEpisodes / episodesPerPage);
 
 
@@ -71,6 +72,9 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   // 当前分页索引（0 开始）
   const initialPage = Math.floor((value - 1) / episodesPerPage);
   const [currentPage, setCurrentPage] = useState<number>(initialPage);
+  useEffect(() => {
+    setCurrentPage(Math.max(0, Math.min(pageCount - 1, Math.floor((value - 1) / episodesPerPage))));
+  }, [value, pageCount, episodesPerPage]);
 
   // 是否倒序显示
   const [descending, setDescending] = useState<boolean>(false);
@@ -287,9 +291,13 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
               return episodes;
             })().map((episodeNumber) => {
               const isActive = episodeNumber === value;
+              const missing = activeSource?.episodes[episodeNumber - 1] === '';
               return (
                 <button
                   key={episodeNumber}
+                  disabled={missing}
+                  title={missing ? '此片源缺少第 ' + episodeNumber + ' 集，可尝试换源' : undefined}
+                  aria-label={missing ? '第 ' + episodeNumber + ' 集缺失' : undefined}
                   onClick={() => handleEpisodeClick(episodeNumber - 1)}
                   className={`h-10 flex items-center justify-center text-sm font-medium rounded-md transition-all duration-200 
                     ${
@@ -298,7 +306,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                         : 'bg-gray-200 text-gray-700 hover:bg-gray-300 hover:scale-105 dark:bg-white/10 dark:text-gray-300 dark:hover:bg-white/20'
                     }`.trim()}
                 >
-                  {episodeNumber}
+                  {missing ? <span className="opacity-60">{episodeNumber} 缺</span> : episodeNumber}
                 </button>
               );
             })}

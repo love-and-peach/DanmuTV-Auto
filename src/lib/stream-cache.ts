@@ -40,19 +40,23 @@ export function createStreamCache(inspect: Inspect) {
 export function watchProgress() {
   let lastTime: number | undefined;
   let lastPosition = 0;
+  let wasSeeking = false;
   let notified = false;
   return {
     position: () => lastPosition,
-    sample(now: number, position: number, playing: boolean) {
+    sample(now: number, position: number, playing: boolean, seeking = false) {
       if (!playing || !Number.isFinite(position)) {
         lastTime = undefined;
         return false;
       }
-      if (lastTime === undefined || position !== lastPosition) {
+      // A seek may never finish on a broken segment. Allow an extra six
+      // seconds, starting over for each new target and when playback resumes.
+      if (lastTime === undefined || position !== lastPosition || seeking !== wasSeeking) {
         lastPosition = position;
         lastTime = now;
+        wasSeeking = seeking;
       }
-      if (notified || now - lastTime < 12000) return false;
+      if (notified || now - lastTime < (seeking ? 18000 : 12000)) return false;
       notified = true;
       return true;
     },

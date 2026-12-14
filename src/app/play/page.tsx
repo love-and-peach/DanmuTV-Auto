@@ -49,13 +49,16 @@ import {
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { searchFromAllSources, getVideoDetail, toSearchResult } from '@/lib/client-search';
-import { matchesWork } from '@/lib/search-ranking';
-import { episodeLabel, formatMedia, mergeMedia, summarizeMedia, versionIndex } from '@/lib/media-language';
-import { createPlaySession, resumePosition, shouldUseSavedComments } from '@/lib/play-session';
+import { matchesWork, sameCatalogTitle } from '@/lib/search-ranking';
+import { episodeLabel, formatMedia, mergeMedia, summarizeMedia } from '@/lib/media-language';
+import { createPlaySession, createSkipGuard, speedOptions, shouldUseSavedComments } from '@/lib/play-session';
+import { useWatchTools } from '@/components/WatchTools';
+import { pickResumeStream, readLanguage, resolveResume, withLanguage } from '@/lib/continue-watching';
 import { alternateEdition, collectPlaySources } from '@/lib/play-sources';
 import { rankStreams } from '@/lib/stream-ranking';
 import { checks, measurements, urlsFor } from '@/lib/stream-checks';
 import { watchProgress } from '@/lib/stream-cache';
+import { bindFullscreen, createSeekUndo, playerShortcut, seekDestination } from '@/lib/player-controls';
 import { SearchResult } from '@/lib/types';
 import { type StreamInfo, processImageUrl } from '@/lib/utils';
 
@@ -120,27 +123,10 @@ function PlayPageClient() {
   const [favorited, setFavorited] = useState(false);
 
   // 跳过片头片尾配置
-  const [skipConfig, setSkipConfig] = useState<{
-    enable: boolean;
-    intro_time: number;
-    outro_time: number;
-  }>({
-    enable: false,
-    intro_time: 0,
-    outro_time: 0,
-  });
-  const skipConfigRef = useRef(skipConfig);
-  useEffect(() => {
-    skipConfigRef.current = skipConfig;
-  }, [
-    skipConfig,
-    skipConfig.enable,
-    skipConfig.intro_time,
-    skipConfig.outro_time,
-  ]);
+  const skipConfigRef = useRef({ enable: false, intro_time: 0, outro_time: 0 });
+  const skipRevision = useRef(0);
 
-  // 跳过检查的时间间隔控制
-  const lastSkipCheckRef = useRef(0);
+  const skipGuard = useRef(createSkipGuard());
 
   // 去广告开关（从 localStorage 继承，默认 true）
   const [blockAdEnabled, setBlockAdEnabled] = useState<boolean>(() => {
@@ -836,6 +822,7 @@ function PlayPageClient() {
 
   // 自定义输入对话框(替代 prompt,因为 Electron 不支持 prompt)
   const showInputDialog = (message: string, defaultValue: string = ''): Promise<string | null> => {
+    fullscreenControl.current?.exit();
     return new Promise((resolve) => {
       // 创建对话框遮罩
       const overlay = document.createElement('div');
@@ -1250,8 +1237,7 @@ function PlayPageClient() {
   const artRef = useRef<HTMLDivElement | null>(null);
   // 播放恢复与个性化设置引用
   const resumeTimeRef = useRef<number | null>(null);
-  const lastVolumeRef = useRef<number>(0.7);
-  const lastPlaybackRateRef = useRef<number>(1);
+  const watch = useWatchTools(() => artPlayerRef.current?.video, showPlayerNotice);
 
   const resolveM3u8PlaylistUrl = async (
     originalUrl: string,
@@ -1376,19 +1362,30 @@ function PlayPageClient() {
   // Cache hits from hovering are usable immediately. Limit the startup budget,
   // then finish testing alternatives independently of video playback.
   const preferBestSource = async (
-    sources: SearchResult[], signal: AbortSignal, latest: () => SearchResult[]
+    plan: ReturnType<typeof resolveResume>, signal: AbortSignal,
+    latest: () => ReturnType<typeof resolveResume>
   ) => {
-    const urls = urlsFor(sources, 0);
+    const urls = urlsFor(plan.items, plan.index);
+    if (plan.audio || plan.subtitles || plan.version) {
+      const preferred = pickResumeStream(rankStreams(plan.items, new Map(), plan.index), plan);
+      if (preferred) urls.unshift(...urls.splice(urls.indexOf(preferred.url), 1));
+    }
     const budget = AbortSignal.any([signal, AbortSignal.timeout(2400)]);
     const warm = urls.some(url => checks.read(url)?.status === 'ok');
     if (!warm || urls.slice(0, 3).some(url => !checks.read(url))) {
       await checks.scan(urls.slice(0, warm ? 3 : 6), warm ? AbortSignal.any([signal, AbortSignal.timeout(650)]) : budget);
     }
     signal.throwIfAborted();
-    const candidates = latest().length ? latest() : sources;
-    const info = measurements(urlsFor(candidates, 0));
+    const current = latest();
+    const info = measurements(urlsFor(current.items, current.index));
     setPrecomputedVideoInfo(info);
-    return rankStreams(candidates, info, 0)[0];
+    const ranked = rankStreams(current.items, info, current.index);
+    const verified = ranked.filter(row => info.get(row.url)?.status === 'ok');
+    const smooth = verified.filter(row => {
+      const probe = info.get(row.url);
+      return !probe?.bitrateMbps || !probe.speedMbps || probe.speedMbps >= probe.bitrateMbps;
+    });
+    return { plan: current, best: pickResumeStream(smooth.length ? smooth : verified.length ? verified : ranked, current) };
   };
 
 
@@ -1432,85 +1429,33 @@ function PlayPageClient() {
     return filteredLines.join('\n');
   }
 
-  // 跳过片头片尾配置相关函数
-  const handleSkipConfigChange = async (newConfig: {
-    enable: boolean;
-    intro_time: number;
-    outro_time: number;
-  }) => {
-    if (!currentSourceRef.current || !currentIdRef.current) return;
+  const applySkipConfig = (config: typeof skipConfigRef.current) => {
+    skipConfigRef.current = config;
+    const settings = artPlayerRef.current?.setting;
+    if (!settings) return;
+    const toggle = settings.find('跳过片头片尾');
+    const intro = settings.find('设置片头');
+    const outro = settings.find('设置片尾');
+    if (toggle) toggle.switch = config.enable;
+    if (intro) intro.tooltip = config.intro_time > 0 ? formatTime(config.intro_time) : '设置片头时间';
+    if (outro) outro.tooltip = config.outro_time < 0 ? '-' + formatTime(-config.outro_time) : '设置片尾时间';
+  };
 
+  const handleSkipConfigChange = async (config: typeof skipConfigRef.current) => {
+    const source = currentSourceRef.current;
+    const id = currentIdRef.current;
+    if (!source || !id) return;
+    skipRevision.current++;
+    skipConfigRef.current = config;
     try {
-      setSkipConfig(newConfig);
-      if (!newConfig.enable && !newConfig.intro_time && !newConfig.outro_time) {
-        await deleteSkipConfig(currentSourceRef.current, currentIdRef.current);
-        artPlayerRef.current.setting.update({
-          name: '跳过片头片尾',
-          html: '跳过片头片尾',
-          switch: skipConfigRef.current.enable,
-          onSwitch: function (item: any) {
-            const newConfig = {
-              ...skipConfigRef.current,
-              enable: !item.switch,
-            };
-            handleSkipConfigChange(newConfig);
-            return !item.switch;
-          },
-        });
-        artPlayerRef.current.setting.update({
-          name: '设置片头',
-          html: '设置片头',
-          icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="5" cy="12" r="2" fill="#ffffff"/><path d="M9 12L17 12" stroke="#ffffff" stroke-width="2"/><path d="M17 6L17 18" stroke="#ffffff" stroke-width="2"/></svg>',
-          tooltip:
-            skipConfigRef.current.intro_time === 0
-              ? '设置片头时间'
-              : `${formatTime(skipConfigRef.current.intro_time)}`,
-          onClick: function () {
-            const currentTime = artPlayerRef.current?.currentTime || 0;
-            if (currentTime > 0) {
-              const newConfig = {
-                ...skipConfigRef.current,
-                intro_time: currentTime,
-              };
-              handleSkipConfigChange(newConfig);
-              return `${formatTime(currentTime)}`;
-            }
-          },
-        });
-        artPlayerRef.current.setting.update({
-          name: '设置片尾',
-          html: '设置片尾',
-          icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7 6L7 18" stroke="#ffffff" stroke-width="2"/><path d="M7 12L15 12" stroke="#ffffff" stroke-width="2"/><circle cx="19" cy="12" r="2" fill="#ffffff"/></svg>',
-          tooltip:
-            skipConfigRef.current.outro_time >= 0
-              ? '设置片尾时间'
-              : `-${formatTime(-skipConfigRef.current.outro_time)}`,
-          onClick: function () {
-            const outroTime =
-              -(
-                artPlayerRef.current?.duration -
-                artPlayerRef.current?.currentTime
-              ) || 0;
-            if (outroTime < 0) {
-              const newConfig = {
-                ...skipConfigRef.current,
-                outro_time: outroTime,
-              };
-              handleSkipConfigChange(newConfig);
-              return `-${formatTime(-outroTime)}`;
-            }
-          },
-        });
+      if (!config.enable && !config.intro_time && !config.outro_time) {
+        applySkipConfig(config);
+        await deleteSkipConfig(source, id);
       } else {
-        await saveSkipConfig(
-          currentSourceRef.current,
-          currentIdRef.current,
-          newConfig
-        );
+        await saveSkipConfig(source, id, config);
       }
-      console.log('跳过片头片尾配置已保存:', newConfig);
-    } catch (err) {
-      console.error('保存跳过片头片尾配置失败:', err);
+    } catch {
+      showPlayerNotice('跳过设置未能保存');
     }
   };
 
@@ -1573,8 +1518,18 @@ function PlayPageClient() {
     return CustomHlsJsLoader;
   };
 
-  const selectSource = (source: SearchResult, index: number, time: number) => {
+  const selectSource = (source: SearchResult, index: number, time: number, initialSkip?: typeof skipConfigRef.current | null) => {
     sessionRef.current?.stop();
+    if (initialSkip !== undefined || currentSourceRef.current !== source.source || currentIdRef.current !== source.id) {
+      const revision = ++skipRevision.current;
+      const empty = { enable: false, intro_time: 0, outro_time: 0 };
+      applySkipConfig(initialSkip || empty);
+      if (initialSkip === undefined) {
+        void getSkipConfig(source.source, source.id).then(config => {
+          if (config && revision === skipRevision.current) applySkipConfig(config);
+        }).catch(() => { /* 不沿用其他片源的片头片尾时间 */ });
+      }
+    }
     lastPosition.current = time;
     resumeTimeRef.current = time;
     setError(null);
@@ -1639,43 +1594,59 @@ function PlayPageClient() {
       });
       if (signal.aborted) return;
       if (!sources.length) throw new Error('未找到可用的播放源');
-      let selected = explicit && !optimize ? sources.find(requested) : sources[0];
-      if (!selected) {
-        setShowAlternatives(true);
-        throw new Error('原播放源不可用，请选择其他播放源');
+      const records = await getAllPlayRecords();
+      if (signal.aborted) return;
+      if ((!explicit || needPrefer) && Object.values(records).some(r =>
+        sameCatalogTitle(r?.title, r?.year, videoTitle, videoYear) &&
+        !latest.some(item => records[generateStorageKey(item.source, item.id)] === r)
+      )) {
+        await complete;
+        if (signal.aborted) return;
       }
-      let preferredIndex: number | undefined;
+      const language = needPrefer || !explicit ? readLanguage() : 'auto';
+      const resolve = () => withLanguage(resolveResume(latest, records, {
+        title: videoTitle || query, year: videoYear, kind: searchType,
+        source: currentSource, id: currentId, aggregate: !explicit || needPrefer,
+        matches: (row, title, year, kind) => (!title && requested(row)) ||
+          matchesWork(row, title, year, kind, searchParams.get('subject') || undefined),
+        key: generateStorageKey,
+      }), language);
+      let plan = resolve();
+      // A saved episode may only exist on a later provider.
+      if (!plan.items.length) {
+        await complete;
+        if (signal.aborted) return;
+        plan = resolve();
+      }
+      let best: ReturnType<typeof pickResumeStream>;
       if (optimize) {
         setLoadingStage('preferring');
         setLoadingMessage('正在验证片源和画质…');
-        let best = await preferBestSource(sources, signal, () => latest);
+        ({ best, plan } = await preferBestSource(plan, signal, resolve));
         // A fast 404 may have won the race against slower catalogue responses.
         if (!best && !signal.aborted) {
           await complete;
           if (signal.aborted) return;
-          best = await preferBestSource(latest, signal, () => latest);
+          ({ best, plan } = await preferBestSource(resolve(), signal, resolve));
         }
         if (signal.aborted) return;
-        if (!best) {
-          throw new Error('已检测的播放地址均不可用，请重新检测或返回搜索');
-        }
-        selected = best.source;
-        preferredIndex = best.index;
+      } else {
+        // An explicit favourite/history entry takes precedence when it exists.
+        const direct = plan.items.filter(requested);
+        best = pickResumeStream(rankStreams(direct.length ? direct : plan.items, new Map(), plan.index), plan);
+        if (best && explicit && !direct.length) setAutoNotice('原片源已失效，已换至 ' + best.source.source_name);
       }
-
-      // Resolve history against the final source only, after validating its episodes.
-      const [records, skip] = await Promise.all([
-        getAllPlayRecords(), getSkipConfig(selected.source, selected.id),
-      ]);
+      if (!best) {
+        if ((!plan.items.length || plan.items.every(item => !item.episodes[plan.index])) && latest.length) {
+          setShowAlternatives(true);
+          throw new Error('没有找到对应集数，请选择片源和起始集');
+        }
+        throw new Error('已检测的播放地址均不可用，请重新检测或返回搜索');
+      }
+      const selected = best.source;
+      const skip = await getSkipConfig(selected.source, selected.id);
       if (signal.aborted) return;
-      const record = records[generateStorageKey(selected.source, selected.id)];
-      const { index, time } = resumePosition(selected.episodes.length, record && {
-        index: versionIndex(selected, record.index, record.movie_version), play_time: record.play_time,
-      });
-      if (skip) setSkipConfig(skip);
-      const savedFailed = checks.read(selected.episodes[index])?.status === 'invalid';
-      const usePreferred = selected.isMovieVersionList && preferredIndex !== undefined && (!record || savedFailed);
-      selectSource(selected, usePreferred ? preferredIndex! : index, time);
+      selectSource(selected, best.index, plan.time, skip);
     };
 
     void init().catch(err => {
@@ -1723,9 +1694,11 @@ function PlayPageClient() {
       return;
     }
     const switchingVersion = target.isMovieVersionList || detail?.isMovieVersionList;
-    const index = switchingVersion ? versionIndex ?? 0
-      : currentEpisodeIndex < target.episodes.length ? currentEpisodeIndex : 0;
-    if (!target.episodes[index]) return;
+    const index = switchingVersion ? versionIndex ?? 0 : currentEpisodeIndex;
+    if (!target.episodes[index]) {
+      triggerGlobalError('此片源缺少当前集，请选择其他线路');
+      return;
+    }
     const currentTime = sessionRef.current?.canSave()
       ? artPlayerRef.current?.currentTime : resumeTimeRef.current;
     const time = (switchingVersion || index === currentEpisodeIndex) && Number.isFinite(currentTime) && currentTime > 0
@@ -1737,10 +1710,47 @@ function PlayPageClient() {
     selectSource(target, index, time);
   };
 
+  const fullscreenControl = useRef<ReturnType<typeof bindFullscreen> | null>(null);
+  const seekUndo = useRef(createSeekUndo());
   useEffect(() => {
-    document.addEventListener('keydown', handleKeyboardShortcuts);
-    return () => document.removeEventListener('keydown', handleKeyboardShortcuts);
-  }, []);
+    if (danmakuPanelOpen) fullscreenControl.current?.exit();
+    // A failed line may be replaced immediately. Leave fullscreen only for a persistent error.
+    if (!playbackError) return;
+    const timer = setTimeout(() => fullscreenControl.current?.exit(), 150);
+    return () => clearTimeout(timer);
+  }, [danmakuPanelOpen, playbackError]);
+
+  useEffect(() => {
+    seekUndo.current.clear();
+    let origin: number | null = null;
+    let frame = 0;
+    const down = (event: PointerEvent) => {
+      const progress = (event.target as Element | null)?.closest?.('.art-progress');
+      if (event.button !== 0 || !progress || !artRef.current?.contains(progress) ||
+          !sessionRef.current?.canSave()) return;
+      origin = artPlayerRef.current.currentTime;
+    };
+    const up = () => {
+      if (origin === null) return;
+      const from = origin;
+      origin = null;
+      cancelAnimationFrame(frame);
+      // Artplayer applies a drag on mouseup, after pointerup.
+      frame = requestAnimationFrame(() => {
+        if (sessionRef.current?.canSave()) seekUndo.current.record(from, artPlayerRef.current.currentTime);
+      });
+    };
+    const cancel = () => { origin = null; };
+    document.addEventListener('pointerdown', down, true);
+    document.addEventListener('pointerup', up, true);
+    document.addEventListener('pointercancel', cancel, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener('pointerdown', down, true);
+      document.removeEventListener('pointerup', up, true);
+      document.removeEventListener('pointercancel', cancel, true);
+    };
+  }, [sourceKey, videoUrl]);
 
   const handleEpisodeChange = (index: number) => {
     if (detailRef.current?.isMovieVersionList) return;
@@ -1764,106 +1774,60 @@ function PlayPageClient() {
   // 键盘快捷键
   // ---------------------------------------------------------------------------
   // 处理全局快捷键
-  const handleKeyboardShortcuts = (e: KeyboardEvent) => {
-    // 忽略输入框中的按键事件
-    if (
-      (e.target as HTMLElement).tagName === 'INPUT' ||
-      (e.target as HTMLElement).tagName === 'TEXTAREA'
-    )
-      return;
-
-    // Alt + 左箭头 = 上一集
-    if (e.altKey && e.key === 'ArrowLeft') {
-      if (detailRef.current && currentEpisodeIndexRef.current > 0) {
-        handlePreviousEpisode();
-        e.preventDefault();
+  useEffect(() => {
+    const handleKeyboardShortcuts = (event: KeyboardEvent) => {
+      const action = playerShortcut(event);
+      if (action === null) return;
+      if (danmakuPanelOpen) {
+        if (action === 'escape') setDanmakuPanelOpen(false);
+        return;
       }
-    }
-
-    // Alt + 右箭头 = 下一集
-    if (e.altKey && e.key === 'ArrowRight') {
-      const d = detailRef.current;
-      const idx = currentEpisodeIndexRef.current;
-      if (d && idx < d.episodes.length - 1) {
-        handleNextEpisode();
-        e.preventDefault();
+      if (action === 'escape') {
+        fullscreenControl.current?.exit();
+        return;
       }
-    }
-
-    // 左箭头 = 快退
-    if (!e.altKey && e.key === 'ArrowLeft') {
-      if (artPlayerRef.current && artPlayerRef.current.currentTime > 5) {
-        artPlayerRef.current.currentTime -= 10;
-        e.preventDefault();
+      const player = artPlayerRef.current;
+      if (!player || playbackError || document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      if (action === 'previous' || action === 'next') {
+        const delta = action === 'previous' ? -1 : 1;
+        if (detailRef.current?.isMovieVersionList ||
+            !detailRef.current?.episodes[currentEpisodeIndexRef.current + delta]) return;
+        event.preventDefault();
+        if (delta < 0) handlePreviousEpisode();
+        else handleNextEpisode();
+        return;
       }
-    }
-
-    // 右箭头 = 快进
-    if (!e.altKey && e.key === 'ArrowRight') {
-      if (
-        artPlayerRef.current &&
-        artPlayerRef.current.currentTime < artPlayerRef.current.duration - 5
-      ) {
-        artPlayerRef.current.currentTime += 10;
-        e.preventDefault();
+      if (action === 'fullscreen') {
+        event.preventDefault();
+        fullscreenControl.current?.toggle();
+        return;
       }
-    }
-
-    // 上箭头 = 音量+
-    if (e.key === 'ArrowUp') {
-      if (artPlayerRef.current && artPlayerRef.current.volume < 1) {
-        artPlayerRef.current.volume =
-          Math.round((artPlayerRef.current.volume + 0.1) * 10) / 10;
-        showPlayerNotice(
-          `音量: ${Math.round(artPlayerRef.current.volume * 100)}`,
-          1200
-        );
-        e.preventDefault();
+      if (!sessionRef.current?.canSave()) return;
+      event.preventDefault();
+      if (action === 'play') {
+        player.toggle();
+      } else if (action === 'mute') {
+        player.muted = !player.muted;
+        showPlayerNotice(player.muted ? '已静音' : '已取消静音', 1200);
+      } else if (action === 'up' || action === 'down') {
+        const step = action === 'up' ? 1 : -1;
+        player.volume = Math.min(1, Math.max(0, (Math.round(player.volume * 10) + step) / 10));
+        showPlayerNotice(`音量 ${Math.round(player.volume * 100)}%`, 1200);
+      } else if (action === 'undo') {
+        const at = seekUndo.current.take();
+        if (at !== null) player.currentTime = at;
+        showPlayerNotice(at === null ? '本集没有可撤销的跳转' : '已撤销跳转', 1200);
+      } else {
+        const at = seekDestination(action, player.currentTime, player.duration);
+        if (at === null) return;
+        seekUndo.current.record(player.currentTime, at);
+        player.currentTime = at;
       }
-    }
+    };
+    document.addEventListener('keydown', handleKeyboardShortcuts);
+    return () => document.removeEventListener('keydown', handleKeyboardShortcuts);
+  }, [danmakuPanelOpen, playbackError]);
 
-    // 下箭头 = 音量-
-    if (e.key === 'ArrowDown') {
-      if (artPlayerRef.current && artPlayerRef.current.volume > 0) {
-        artPlayerRef.current.volume =
-          Math.round((artPlayerRef.current.volume - 0.1) * 10) / 10;
-        showPlayerNotice(
-          `音量: ${Math.round(artPlayerRef.current.volume * 100)}`,
-          1200
-        );
-        e.preventDefault();
-      }
-    }
-
-    // 空格 = 播放/暂停
-    if (e.key === ' ') {
-      if (artPlayerRef.current) {
-        artPlayerRef.current.toggle();
-        e.preventDefault();
-      }
-    }
-
-    // f 键 = 切换全屏
-    if (e.key === 'f' || e.key === 'F') {
-      if (artPlayerRef.current) {
-        // 在 Electron 环境下使用系统级全屏
-        if (typeof window !== 'undefined' && (window as any).electronAPI) {
-          (async () => {
-            try {
-              const isFullScreen = await (window as any).electronAPI.isFullScreen();
-              await (window as any).electronAPI.setFullScreen(!isFullScreen);
-            } catch (err) {
-              console.error('切换全屏失败:', err);
-            }
-          })();
-        } else {
-          // 非 Electron 环境使用网页全屏
-          artPlayerRef.current.fullscreen = !artPlayerRef.current.fullscreen;
-        }
-        e.preventDefault();
-      }
-    }
-  };
 
   // ---------------------------------------------------------------------------
   // 播放记录相关
@@ -2038,13 +2002,14 @@ function PlayPageClient() {
     setPlaybackError('');
     setIsVideoLoading(true);
     lastSaveTimeRef.current = 0;
-    lastSkipCheckRef.current = 0;
+    skipGuard.current = createSkipGuard();
     const session = createPlaySession(videoUrl, reason => {
       const player = artPlayerRef.current;
       if (player?.currentTime > 0 && Number.isFinite(player.currentTime)) {
         resumeTimeRef.current = player.currentTime;
       }
       if (!resumeTimeRef.current) resumeTimeRef.current = lastPosition.current;
+      watch.cancel();
       checks.drop(videoUrl);
       setFailedUrls(prev => new Set(prev).add(videoUrl));
       setIsVideoLoading(false);
@@ -2059,11 +2024,18 @@ function PlayPageClient() {
     const watchdog = window.setInterval(() => {
       const video = artPlayerRef.current?.video as HTMLVideoElement | undefined;
       if (!video || !session.canSave()) return;
-      if (progress.sample(performance.now(), video.currentTime, !video.paused && !video.ended && !video.seeking)) {
+      if (progress.sample(performance.now(), video.currentTime, !video.paused && !video.ended, video.seeking)) {
         session.fail('播放长时间中断');
       }
     }, 1000);
-    const stopSession = () => { window.clearInterval(watchdog); session.stop(); };
+    const stopSession = () => {
+      window.clearInterval(watchdog);
+      if (session === sessionRef.current) {
+        watch.cancel();
+        if (session.canSave()) void saveCurrentPlayProgress();
+      }
+      session.stop();
+    };
 
     // 检测是否为WebKit浏览器
     const isWebkit =
@@ -2103,7 +2075,7 @@ function PlayPageClient() {
     try {
       // 创建新的播放器实例
       danmakuPluginRef.current = null;
-      Artplayer.PLAYBACK_RATE = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+      Artplayer.PLAYBACK_RATE = speedOptions;
       Artplayer.USE_RAF = true;
       // Automatic URL reloads can race a manual switch. HLS already retries
       // internally, and terminal failures have an explicit retry action.
@@ -2113,9 +2085,9 @@ function PlayPageClient() {
         container: artRef.current,
         url: videoUrl,
         poster: videoCover,
-        volume: 0.7,
+        volume: watch.get().volume,
         isLive: false,
-        muted: false,
+        muted: watch.get().muted,
         autoplay: true,
         pip: true,
         autoSize: false,
@@ -2185,14 +2157,10 @@ function PlayPageClient() {
             });
 
             video.hls = hls;
-            let recovered = false;
             hls.on(Hls.Events.ERROR, (_event: any, data: any) => {
               if (!data.fatal || !active.active() || video.hls !== hls) return;
-              if (!recovered && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                recovered = true;
-                hls.recoverMediaError();
-                return;
-              }
+              // A fatal detach can silently pause a ready player forever.
+              // HLS already retries nonfatal segment failures internally.
               active.fail('当前片源无法播放');
             });
             try {
@@ -2594,46 +2562,20 @@ function PlayPageClient() {
           // 忽略 window.art 挂载失败
         }
         
-        // Electron 环境下，使用系统级全屏替代网页全屏
-        if (typeof window !== 'undefined' && (window as any).electronAPI) {
-          const fullscreenBtn = artPlayerRef.current?.template?.$fullscreen;
-          if (fullscreenBtn) {
-            // 移除原有的点击事件监听器
-            const newFullscreenBtn = fullscreenBtn.cloneNode(true);
-            fullscreenBtn.parentNode?.replaceChild(newFullscreenBtn, fullscreenBtn);
-            
-            // 添加新的点击事件
-            newFullscreenBtn.addEventListener('click', async () => {
-              try {
-                const isFullScreen = await (window as any).electronAPI.isFullScreen();
-                await (window as any).electronAPI.setFullScreen(!isFullScreen);
-              } catch (err) {
-                console.error('切换全屏失败:', err);
-              }
-            });
-          }
-          
-          // 监听 Electron 全屏状态变化，同步到播放器 UI
-          if ((window as any).electronAPI.onFullScreenChange) {
-            const unsubscribe = (window as any).electronAPI.onFullScreenChange((isFullScreen: boolean) => {
-              // 更新播放器的全屏状态显示（不触发实际全屏切换）
-              if (artPlayerRef.current) {
-                artPlayerRef.current.fullscreen = isFullScreen;
-              }
-            });
-            if (typeof unsubscribe === 'function') artPlayerRef.current.on('destroy', unsubscribe);
-          }
-        }
-        
+        fullscreenControl.current = bindFullscreen(artPlayerRef.current, (window as any).electronAPI);
+        artPlayerRef.current.on('destroy', () => { fullscreenControl.current = null; });
       });
+
 
       const instance = artPlayerRef.current;
       instance.on('video:volumechange', () => {
-        if (instance === artPlayerRef.current) lastVolumeRef.current = instance.volume;
+        if (instance === artPlayerRef.current && sessionRef.current?.canSave()) {
+          watch.save({ volume: instance.video.volume, muted: instance.video.muted });
+        }
       });
       instance.on('video:ratechange', () => {
         if (instance === artPlayerRef.current && sessionRef.current?.canSave()) {
-          lastPlaybackRateRef.current = instance.playbackRate;
+          if (speedOptions.includes(instance.video.playbackRate)) watch.save({ rate: instance.video.playbackRate });
         }
       });
 
@@ -2656,61 +2598,43 @@ function PlayPageClient() {
         resumeTimeRef.current = null;
 
         setIsVideoLoading(false);
-        if (resumePlayRef.current) {
+        if (watch.pauseOnReady.current) {
+          resumePlayRef.current = false;
+          watch.pauseOnReady.current = false;
+          instance.video.pause();
+        } else if (resumePlayRef.current) {
           resumePlayRef.current = false;
           void instance.video.play().catch(() => {});
         }
-        if (Math.abs(instance.volume - lastVolumeRef.current) > 0.01) {
-          instance.volume = lastVolumeRef.current;
-        }
-        if (Math.abs(instance.playbackRate - lastPlaybackRateRef.current) > 0.01) {
-          instance.playbackRate = lastPlaybackRateRef.current;
-        }
+        const { volume, muted, rate } = watch.get();
+        if (instance.video.volume !== volume) instance.video.volume = volume;
+        if (instance.video.muted !== muted) instance.video.muted = muted;
+        if (instance.video.playbackRate !== rate) instance.video.playbackRate = rate;
       });
 
-      // 监听视频时间更新事件，实现跳过片头片尾
-      artPlayerRef.current.on('video:timeupdate', () => {
-        if (instance !== artPlayerRef.current || !sessionRef.current?.canSave() || !skipConfigRef.current.enable) return;
-
-        const currentTime = artPlayerRef.current.currentTime || 0;
-        const duration = artPlayerRef.current.duration || 0;
-        const now = Date.now();
-
-        // 限制跳过检查频率为1.5秒一次
-        if (now - lastSkipCheckRef.current < 1500) return;
-        lastSkipCheckRef.current = now;
-
-        // 跳过片头
-        if (
-          skipConfigRef.current.intro_time > 0 &&
-          currentTime < skipConfigRef.current.intro_time
-        ) {
-          artPlayerRef.current.currentTime = skipConfigRef.current.intro_time;
-          showPlayerNotice(
-            `已跳过片头 (${formatTime(skipConfigRef.current.intro_time)})`,
-            1800
-          );
-        }
-
-        // 跳过片尾
-        if (
-          skipConfigRef.current.outro_time < 0 &&
-          duration > 0 &&
-          currentTime >
-            artPlayerRef.current.duration + skipConfigRef.current.outro_time
-        ) {
-          if (
-            !detailRef.current?.isMovieVersionList && currentEpisodeIndexRef.current <
-            (detailRef.current?.episodes?.length || 1) - 1
-          ) {
-            handleNextEpisode();
-          } else {
-            artPlayerRef.current.pause();
-          }
-          showPlayerNotice(
-            `已跳过片尾 (${formatTime(skipConfigRef.current.outro_time)})`,
-            1800
-          );
+      const finishEpisode = (skipping: boolean) => {
+        const active = sessionRef.current;
+        if (instance !== artPlayerRef.current || !active?.canSave()) return;
+        const current = detailRef.current;
+        const hasNext = current && !current.isMovieVersionList &&
+          current.episodes[currentEpisodeIndexRef.current + 1];
+        watch.finish(active, instance.template.$player, hasNext ? () => {
+          resumePlayRef.current = true;
+          handleNextEpisode();
+        } : null, skipping);
+      };
+      instance.on('video:play', () => { if (instance === artPlayerRef.current) watch.cancel(); });
+      instance.on('video:seeking', () => { if (instance === artPlayerRef.current) watch.cancel(); });
+      instance.on('video:timeupdate', () => {
+        if (instance !== artPlayerRef.current || !sessionRef.current?.canSave() ||
+            instance.video.paused || instance.video.seeking || instance.video.ended) return;
+        const config = skipConfigRef.current;
+        const action = skipGuard.current.check(config, instance.currentTime, instance.duration);
+        if (action === 'intro') {
+          instance.currentTime = config.intro_time;
+          showPlayerNotice('已跳过片头 · ' + formatTime(config.intro_time), 1800);
+        } else if (action === 'outro') {
+          finishEpisode(true);
         }
       });
 
@@ -2722,13 +2646,8 @@ function PlayPageClient() {
 
       instance.on('video:ended', () => {
         if (instance !== artPlayerRef.current || !instance.video.ended) return;
-        const index = currentEpisodeIndexRef.current;
-        if (!detailRef.current?.isMovieVersionList && detailRef.current?.episodes[index + 1]) {
-          sessionRef.current?.next(
-            () => instance === artPlayerRef.current && instance.video.ended && currentEpisodeIndexRef.current === index,
-            handleNextEpisode
-          );
-        }
+        void saveCurrentPlayProgress();
+        finishEpisode(false);
       });
 
       artPlayerRef.current.on('video:timeupdate', () => {
@@ -2770,6 +2689,7 @@ function PlayPageClient() {
   // Release HLS and the danmaku worker when leaving the play page.
   useEffect(() => {
     return () => {
+      skipRevision.current++;
       const player = artPlayerRef.current;
       player?.video?.hls?.destroy();
       player?.destroy();
@@ -3050,8 +2970,9 @@ function PlayPageClient() {
                   {availableSources.map(item => (
                     <button key={`${item.source}:${item.id}`} type="button"
                       className="rounded-lg border border-green-600 px-3 py-2 text-sm hover:bg-green-600/10"
-                      onClick={() => handleSourceChange(item.source, item.id)}>
+                      onClick={() => selectSource(item, item.episodes.findIndex(Boolean), 0)}>
                       {item.source_name} · {item.title} {item.year} · {summarizeMedia([item])}
+                      {!item.isMovieVersionList && item.episodes.length > 1 && ' · 从第 ' + (item.episodes.findIndex(Boolean) + 1) + ' 集开始'}
                     </button>
                   ))}
                 </div>
@@ -3133,6 +3054,7 @@ function PlayPageClient() {
               {autoOverride === sourceKey && <button type="button" className="hover:underline"
                 onClick={() => setAutoOverride('')}>恢复手动弹幕</button>}
               <button type="button" className="hover:underline" onClick={() => setDanmakuPanelOpen(true)}>手动弹幕</button>
+              {watch.controls}
             </div>
           </div>
           {/* 第二行：播放器和选集 */}
